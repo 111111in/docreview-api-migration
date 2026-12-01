@@ -1,0 +1,83 @@
+name: Verify DocReview
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test ./...
+      - if: runner.os == 'Linux'
+        run: go test -race ./...
+      - name: Review demo snapshots
+        run: go run ./cmd/docreview analyze -base-dir examples/demo/base -head-dir examples/demo/head -out out/demo
+      - name: Replay the annotated suite
+        run: go run ./cmd/docreview replay -out out/replay
+      - name: Verify cross-repository migration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./examples/impact/demo.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docreview-demo-${{ runner.os }}
+          path: |
+            out/demo/
+            out/replay/
+            out/impact-demo/*/verification.md
+            out/impact-demo/*/planned/
+            out/impact-demo/*/verified/
+            out/impact-demo/*/*.log
+          if-no-files-found: error
+  exercise-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: fixture
+        name: Create a Git base and head from the demo
+        shell: bash
+        run: |
+          repo="$(mktemp -d "$RUNNER_TEMP/docreview-fixture.XXXXXX")"
+          cp -R examples/demo/base/. "$repo/"
+          git -C "$repo" init -q --initial-branch=main
+          git -C "$repo" config user.name 'DocReview fixture'
+          git -C "$repo" config user.email 'fixture@example.test'
+          git -C "$repo" add .
+          git -C "$repo" commit -qm 'Base API and request examples'
+          base="$(git -C "$repo" rev-parse HEAD)"
+          cp examples/demo/head/openapi.yaml "$repo/openapi.yaml"
+          git -C "$repo" add openapi.yaml
+          git -C "$repo" commit -qm 'Require registration email'
+          head="$(git -C "$repo" rev-parse HEAD)"
+          printf 'repo=%s\nbase=%s\nhead=%s\n' "$repo" "$base" "$head" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: docreview
+        with:
+          repository-path: ${{ steps.fixture.outputs.repo }}
+          base: ${{ steps.fixture.outputs.base }}
+          head: ${{ steps.fixture.outputs.head }}
+      - name: Assert both repairs and check the patch
+        env:
+          REPORT_DIR: ${{ steps.docreview.outputs.report-dir }}
+          FIXTURE_REPO: ${{ steps.fixture.outputs.repo }}
+        run: |
+          jq -e '.mode == "links" and .validated_repairs == 2' "$REPORT_DIR/review.json"
+          git -C "$FIXTURE_REPO" apply --check "$REPORT_DIR/suggestions.patch"

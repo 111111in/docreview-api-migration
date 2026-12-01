@@ -1,0 +1,56 @@
+{
+  "name": "Svix original Git snapshots and upstream README files",
+  "cases": [
+    {
+      "id": "svix-pr-2749-original",
+      "source": "https://github.com/svix/svix-webhooks/commit/98b0637bbd8d795bd69a232a749ecbc48be718c3",
+      "note": "Original Git snapshots and selected upstream Markdown files.",
+      "git": {
+        "repo": "../../out/upstream-svix",
+        "base": "3eb219f067bcd49c30a6b3d5be91ac9d7ca1ebfb",
+        "head": "98b0637bbd8d795bd69a232a749ecbc48be718c3",
+        "spec": "codegen/lib-openapi.json",
+        "docs": [
+          "README.md",
+          "README_LIBS.md",
+          "svix-cli/README.md"
+        ]
+      },
+      "expected": []
+    },
+    {
+      "id": "svix-pr-2782-original",
+      "source": "https://github.com/svix/svix-webhooks/commit/fea60933bdf4dc10a47ce14ae132acaf18fc305c",
+      "note": "Original Git snapshots and selected upstream Markdown files.",
+      "git": {
+        "repo": "../../out/upstream-svix",
+        "base": "220d529421fe7cd4fbedd3a515d62613cc6ee644",
+        "head": "fea60933bdf4dc10a47ce14ae132acaf18fc305c",
+        "spec": "codegen/lib-openapi.json",
+        "docs": [
+          "README.md",
+          "README_LIBS.md",
+          "svix-cli/README.md"
+        ]
+      },
+      "expected": []
+    },
+    {
+      "id": "svix-pr-2785-original",
+      "source": "https://github.com/svix/svix-webhooks/commit/9ce7e29fb433659197fe9ffab5b82a52b429a20b",
+      "note": "Original Git snapshots and selected upstream Markdown files.",
+      "git": {
+        "repo": "../../out/upstream-svix",
+        "base": "6f801e9647a6bf7022d6e85567198c36c4086019",
+        "head": "9ce7e29fb433659197fe9ffab5b82a52b429a20b",
+        "spec": "codegen/lib-openapi.json",
+        "docs": [
+          "README.md",
+          "README_LIBS.md",
+          "svix-cli/README.md"
+        ]
+      },
+      "expected": []
+    }
+  ]
+}

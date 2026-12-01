@@ -1,0 +1,46 @@
+name: Review API documentation
+
+on:
+  pull_request:
+    paths:
+      - 'examples/demo/head/openapi.yaml'
+      - 'examples/demo/head/README.md'
+      - 'examples/demo/head/docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docreview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read pull request commits
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          path: pull-request
+          persist-credentials: false
+      - name: Check out the reviewer from the base commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: reviewer
+          persist-credentials: false
+      - name: Review examples changed by the API contract
+        id: docreview
+        uses: ./reviewer
+        with:
+          repository-path: pull-request
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          spec: examples/demo/head/openapi.yaml
+          docs: examples/demo/head/README.md,examples/demo/head/docs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: api-documentation-review
+          path: ${{ steps.docreview.outputs.report-dir }}
+          if-no-files-found: error

@@ -1,0 +1,49 @@
+openapi: 3.1.0
+info:
+  title: Campus Events
+  version: 1.1.0
+paths:
+  /events/{eventId}/registrations:
+    parameters:
+      - name: eventId
+        in: path
+        required: true
+        schema: {type: string}
+    post:
+      operationId: registerAttendee
+      summary: Register an attendee for a campus event
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Registration'}
+      responses:
+        '201': {description: Registration created}
+  /sessions:
+    post:
+      operationId: createSession
+      summary: Sign in to create a user session
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: {type: string}
+                contactEmail: {type: string}
+      responses:
+        '201': {description: Session created}
+components:
+  schemas:
+    Registration:
+      type: object
+      additionalProperties: false
+      required: [name, contactEmail]
+      properties:
+        name: {type: string}
+        contactEmail:
+          type: string
+          format: email
+          example: attendee@example.test

@@ -1,0 +1,115 @@
+# DocReview · API 变更与迁移 Agent
+
+在合并接口 PR 前，找出受影响的 Markdown 调用示例，生成可审阅的补丁，并用新版接口契约验证补丁。结果包含接口变更、文档位置、定位依据和修复状态。主体用 Go 开发。
+
+## 跨仓库迁移演示
+
+在 Windows 上从项目根目录运行这条命令。需要 Go 1.25 或更新版本以及 Git。
+
+~~~powershell
+.\examples\impact\demo.ps1
+~~~
+
+脚本在 `out/impact-demo` 下创建一个带独立 Git 历史的服务端和两个 Go 下游仓库。演示使用受 Svix 字段改名启发的本地 API。它会先验证原客户端与旧 API 正常工作，再复现新版 API 上过滤条件失效，最后应用补丁、重跑两套业务测试并复查调用点。每次运行有独立目录，里面保存 `verification.md`、审查报告、每个仓库的补丁和逐阶段测试日志。
+
+只做静态扫描时，用现成配置运行：
+
+~~~powershell
+go run ./cmd/docreview impact -config examples/impact/impact.json -out out/impact-preview
+~~~
+
+`impact` 从接口契约定位变更，再从已登记的 Go 仓库里找目标请求。它使用 Go 语法树与类型信息核对 HTTP 调用，从 `http.NewRequest` 或 `http.NewRequestWithContext` 追踪 `bytes.NewReader` 和 `encoding/json.Marshal`。已证明专用于该请求的内联字符串键 map 或匿名结构体，可以生成字段改名补丁。结构体的 `omitempty` 和其他标签会保留。请求体共享、动态生成或新旧键并存时，会标为人工确认。
+
+真实项目可复制 [配置示例](examples/impact/impact.json)。服务端配置 `repo`、`base`、`head` 和 `spec`，各客户端配置 `repo`、`ref`、`roots` 与服务身份。路径相对配置文件。建议用 Git 提交固定下游版本。服务身份支持登记的绝对 URL 主机或作为服务根地址传入的函数参数，后者接一个静态路径。同名下游 URL 和自定义客户端封装仍需适配。CLI 只读取提交和写出审查产物，业务测试由对应仓库执行。
+
+[GitHub Action](action.yml) 可接收来自可信检出的 `impact-config`。工作流需要先检出配置中登记的下游仓库。Action 使用当前 PR 的服务端提交生成影响摘要和补丁，以下游配置中的引用确定分析版本。托管运行需要真实目标仓库。
+
+## 三分钟演示
+
+需要 Go 1.25 或更新版本。分析目录快照可离线运行。Git PR 分析另需 Git。
+
+~~~powershell
+go run ./cmd/docreview analyze -base-dir examples/demo/base -head-dir examples/demo/head -out out/demo
+go run ./cmd/docreview replay -out out/replay
+go test ./...
+~~~
+
+演示中，报名接口新增必填字段 `contactEmail`。工具找到快速开始中的 `curl` 请求和嵌套在 `registerAttendee` 章节下的 JSON 请求，给出两处通过新版契约校验的补丁。同样是 JSON 的响应示例不会进入请求分析。
+
+产物包括 `out/demo/review.md`、`out/demo/review.json` 和 `out/demo/suggestions.patch`。JSON 中有每个示例的关联与验证结果，适合用来解释告警和排查漏报。
+
+## 审查自己的 PR
+
+先同时获取 PR 的目标分支与提交。运行以下命令，将仓库路径和提交替换成实际值：
+
+~~~powershell
+go build -o dist/docreview.exe ./cmd/docreview
+.\dist\docreview.exe analyze -repo ../my-api -base origin/main -head HEAD -spec openapi.yaml -docs README.md,docs -out out/pr
+~~~
+
+工具比较 PR 头提交和目标分支的 Git merge base，从提交树读取文档。需要应用补丁时，在目标仓库的相应 PR 提交上先运行 `git apply --check <补丁绝对路径>`。审阅通过后再运行 `git apply <补丁绝对路径>`。可用 `-fail-on-findings` 在已编译的 CLI 中启用退出码 1。
+
+[GitHub Actions 模板](.github/workflows/review-pr.yml) 在 PR 中运行分析，将发现写到检查摘要，并提供补丁与 JSON 下载。项目和工作流需要先进入目标分支。在本仓库演示时，提交一个只修改 `examples/demo/head/openapi.yaml` 的 PR，例如在报名对象里加入带示例的必填字段 `locale`。工作流从基准提交加载审查工具，以 PR 的 Git 快照作为输入。 [GitHub PR 触发与摘要文档](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+
+其他仓库可以通过 [复合 Action](action.yml) 接入。发布本项目后，在目标仓库的工作流中用 `uses: owner/docreview@固定提交SHA`，先以 `fetch-depth: 0` 检出待审仓库，再传入 PR 的 `base.sha`、`head.sha`、`spec` 和 `docs`。Action 的 `report-dir` 输出可交给 `actions/upload-artifact`。设置 `fail-on-findings: 'true'` 会将命中变为检查失败。
+
+## 处理流程
+
+~~~text
+Git merge base 与 PR head → OpenAPI 变更
+                           ↓
+Markdown 请求提取 → 接口关联 → 双版本契约检查
+                           ↓
+                  定点修复 → 重新解析并校验 → PR 摘要、补丁、追踪
+~~~
+
+- **接口关联。** `rules` 模式使用显式方法与路径。`context` 模式加入 Markdown 标题层级、操作 ID 和相关词检索。候选同时包含改动与未改动的接口。
+- **跨文档检索。** 默认 `links` 模式在当前段落无法定位接口时，沿仓库内的 API 参考链接和锚点查找，最多跟踪两跳。报告保存链接出处、锚点和接口证据行。引用相互冲突时保留歧义。
+- **模型工具调用。** `model` 模式在离线证据仍不足时调用模型。模型通过只读的 `read_operation` 查看候选，并引用原文。调用次数、工具名称和选择结果写入追踪。
+- **补丁与验证。** 代码用旧契约校验原示例，用新契约校验补丁。唯一可对齐的命名格式变更会保留原值。改名有歧义、存在冲突值或缺少合法示例值时，需要人工确认。
+- **支持范围。** OpenAPI 3.1 的仓库内单文件 YAML 或 JSON，支持同文件引用。检查既有接口 JSON 请求对象的顶层字段改名、必填、删除、类型和枚举变化。文档支持带请求上下文的 Markdown JSON 块和静态 `curl`。顶层组合 schema、外部引用、响应、SDK 和纯代码变更在当前范围之外。 [OpenAPI 3.1 规范](https://spec.openapis.org/oas/v3.1.1.html)
+
+### 使用模型模式
+
+使用支持 Chat Completions 工具调用的端点。环境变量 `DOCREVIEW_API_KEY` 用于认证，`DOCREVIEW_LLM_URL` 填完整的 Chat Completions 地址，`DOCREVIEW_MODEL` 填该端点的模型名。该模式向端点传输挑选后的标题和附近段落、接口元数据与请求字段名。
+
+~~~powershell
+go run ./cmd/docreview replay -mode links,model -llm-budget 4 -out out/model
+~~~
+
+默认演示与 PR 工作流使用 `links`。在运行中的 Ollama 上，可以传 `-llm-url http://127.0.0.1:11434/v1/chat/completions -llm-model qwen2.5:7b`，将模型名和端口换成实际值。已有模拟响应测试和一次真实 Qwen2.5 7B 工具调用评测。 [Ollama Chat Completions 兼容接口](https://docs.ollama.com/api/openai-compatibility)
+
+## 评测与复盘
+
+33 个人工构造场景包含 19 个标注发现。每条标签按「文件、行号、接口」匹配。标注含 `expected_body` 时，补丁通过新版契约后还要与预期 JSON 对象比对。报告会记录字段或值不一致的修复。
+
+| 模式 | 命中 | 误报 | 漏报 | 查全率 | 可修复示例命中 |
+|---|---:|---:|---:|---:|---:|
+| 显式方法与路径 | 10 | 0 | 9 | 52.6% | 7/16 |
+| 章节与接口上下文 | 13 | 0 | 6 | 68.4% | 10/16 |
+| 跨文档链接 | 18 | 0 | 1 | 94.7% | 15/16 |
+| 跨文档链接与本地 Qwen2.5 7B | 19 | 0 | 0 | 100% | 16/16 |
+
+跨文档检索补回五处示例。剩下的 “Public transit card” 在本地检索中同时匹配通勤卡和停车卡。一次 Qwen2.5 7B 测试中，模型查看候选并选中通勤卡接口，补丁通过契约校验。模型模式的结果来自这批材料上的一次实测。
+
+### 公开 PR 回放
+
+- **原仓库。** 三条 Svix PR 的原始 Git 快照，使用真实 OpenAPI 文件和所选 README。三条在该范围内均为零发现，这组主要验证 Git 集成和真实契约兼容性。 [#2749 提交](https://github.com/svix/svix-webhooks/commit/98b0637bbd8d795bd69a232a749ecbc48be718c3) · [#2782 提交](https://github.com/svix/svix-webhooks/commit/fea60933bdf4dc10a47ce14ae132acaf18fc305c) · [#2785 提交](https://github.com/svix/svix-webhooks/commit/9ce7e29fb433659197fe9ffab5b82a52b429a20b)
+- **派生回归。** 从公开契约提取所需字段定义，并手写六个消费者示例。显式规则和章节上下文均命中 1/2，跨文档链接命中 2/2。补丁把 `event_types` 和 `with_content` 改成新版拼写，保留原来的列表与布尔值。 [Svix 改名原始提交](https://github.com/svix/svix-webhooks/commit/98b0637bbd8d795bd69a232a749ecbc48be718c3)
+- **维护者标注。** Dropbox Sign 的四个官方请求示例在 #530 移除了 `signer_experience`，而 #534 从生成的公开文档规范里隐藏了该字段。回放提取原文件中的 `signer_experience` 和 `test_mode`，放入 Markdown 请求块。目标结果取自维护者更新后的文件。四个旧示例均正确修复，四个已更新示例均未告警。该组覆盖这一次文档变更的字段投影。完整 OpenAPI 3.0 规范和完整请求的兼容性仍需另行验证。 [旧示例与公开规范基准](https://github.com/hellosign/hellosign-openapi/tree/596d461a19329c591af0bd629e5d7808c0d0ad86) · [维护者修改 #530](https://github.com/hellosign/hellosign-openapi/commit/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472) · [公开规范修改 #534](https://github.com/hellosign/hellosign-openapi/commit/31d1f322a8733cc24325c3c61b5e60873750c21f)
+
+~~~powershell
+go run ./cmd/docreview replay -cases examples/replay/svix-contract-cases.json -out out/replay-svix
+go run ./cmd/docreview replay -cases examples/replay/dropbox-sign-cases.json -out out/replay-dropbox-sign
+git init out/upstream-svix
+git -C out/upstream-svix fetch --no-tags --depth=2 https://github.com/svix/svix-webhooks.git 98b0637bbd8d795bd69a232a749ecbc48be718c3 fea60933bdf4dc10a47ce14ae132acaf18fc305c 9ce7e29fb433659197fe9ffab5b82a52b429a20b
+go run ./cmd/docreview replay -cases examples/replay/svix-git-cases.json -out out/replay-svix-git
+~~~
+
+已有包含这些提交的完整 Git 仓库时，可直接使用对应路径。每个 Git 回放案例的输入包含 `repo`、`base`、`head`、`spec` 和 `docs`，文档标注引用 head 的行号。
+
+### 面试演示顺序
+
+1. 用报名接口 PR 展示两个告警和修复，应用补丁后重跑为零发现。
+2. 展示 Svix 的真实字段改名，沿文档链接定位示例，解释为什么修复必须保留消费者提供的值。
+3. 对照评测结果，说明哪些情况可以由链接证据确定，哪些歧义需要调用模型。

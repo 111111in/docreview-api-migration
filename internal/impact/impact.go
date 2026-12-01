@@ -1,0 +1,271 @@
+// Package impact connects OpenAPI changes to registered downstream Go requests.
+package impact
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"go/importer"
+	"go/token"
+	"go/types"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"docreview/internal/contract"
+	"docreview/internal/review"
+	"docreview/internal/source"
+)
+
+type Config struct {
+	Provider  Provider   `json:"provider"`
+	Consumers []Consumer `json:"consumers"`
+}
+
+type Provider struct {
+	Repo    string   `json:"repo,omitempty"`
+	Base    string   `json:"base,omitempty"`
+	Head    string   `json:"head,omitempty"`
+	BaseDir string   `json:"base_dir,omitempty"`
+	HeadDir string   `json:"head_dir,omitempty"`
+	Spec    string   `json:"spec"`
+	Docs    []string `json:"docs,omitempty"`
+}
+
+type Consumer struct {
+	Name         string   `json:"name"`
+	Repo         string   `json:"repo"`
+	Ref          string   `json:"ref,omitempty"`
+	Roots        []string `json:"roots"`
+	Hosts        []string `json:"hosts,omitempty"`
+	OriginParams []string `json:"origin_parameters,omitempty"`
+}
+
+type Report struct {
+	Spec          string            `json:"spec"`
+	Base          string            `json:"base"`
+	Head          string            `json:"head"`
+	Changes       []contract.Change `json:"changes"`
+	Documentation *review.Report    `json:"documentation,omitempty"`
+	Consumers     []ConsumerReport  `json:"consumers"`
+}
+
+type ConsumerReport struct {
+	Name     string    `json:"name"`
+	Revision string    `json:"revision"`
+	Files    int       `json:"files_scanned"`
+	Requests int       `json:"matched_requests"`
+	Findings []Finding `json:"findings"`
+	Warnings []string  `json:"warnings,omitempty"`
+	Patch    string    `json:"-"`
+}
+
+type Finding struct {
+	File      string            `json:"file"`
+	Line      int               `json:"line"`
+	Operation string            `json:"operation"`
+	Status    string            `json:"status"`
+	Evidence  string            `json:"evidence"`
+	Changes   []contract.Change `json:"changes"`
+}
+
+const (
+	PatchReady = "patch_ready"
+	Manual     = "manual_review"
+)
+
+var safeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+func Load(name string) (*Config, error) {
+	file, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	const maxConfig = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(file, maxConfig+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfig {
+		return nil, fmt.Errorf("impact configuration exceeds %d bytes", maxConfig)
+	}
+	var config Config
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&config); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("unexpected data after impact configuration")
+	}
+	root := filepath.Dir(name)
+	config.Provider.Repo = resolve(root, config.Provider.Repo)
+	config.Provider.BaseDir = resolve(root, config.Provider.BaseDir)
+	config.Provider.HeadDir = resolve(root, config.Provider.HeadDir)
+	for i := range config.Consumers {
+		config.Consumers[i].Repo = resolve(root, config.Consumers[i].Repo)
+	}
+	return &config, nil
+}
+
+func resolve(base, name string) string {
+	if name == "" || filepath.IsAbs(name) {
+		return name
+	}
+	return filepath.Join(base, name)
+}
+
+func (c Config) validate() error {
+	if c.Provider.Spec == "" || len(c.Consumers) == 0 {
+		return fmt.Errorf("provider.spec and at least one consumer are required")
+	}
+	p := c.Provider
+	if p.Repo != "" {
+		if p.Base == "" || p.Head == "" || p.BaseDir != "" || p.HeadDir != "" {
+			return fmt.Errorf("Git provider requires repo, base and head")
+		}
+	} else if p.BaseDir == "" || p.HeadDir == "" || p.Base != "" || p.Head != "" {
+		return fmt.Errorf("directory provider requires base_dir and head_dir")
+	}
+	names := make(map[string]bool)
+	for _, consumer := range c.Consumers {
+		name := strings.ToLower(consumer.Name)
+		if !safeName.MatchString(consumer.Name) || names[name] || consumer.Repo == "" || len(consumer.Roots) == 0 {
+			return fmt.Errorf("invalid or duplicate consumer %q; repo and roots are required", consumer.Name)
+		}
+		if len(consumer.Hosts)+len(consumer.OriginParams) == 0 {
+			return fmt.Errorf("consumer %q needs hosts or origin_parameters", consumer.Name)
+		}
+		for _, host := range consumer.Hosts {
+			if host == "" || strings.ContainsAny(host, "/@?#\\ \t\r\n") {
+				return fmt.Errorf("consumer %q has invalid host %q", consumer.Name, host)
+			}
+		}
+		for _, name := range consumer.OriginParams {
+			if !token.IsIdentifier(name) || name == "_" {
+				return fmt.Errorf("consumer %q has invalid origin parameter %q", consumer.Name, name)
+			}
+		}
+		names[name] = true
+	}
+	return nil
+}
+
+type closer func()
+
+func openProvider(ctx context.Context, p Provider) (base, head source.Snapshot, refs [2]string, close closer, err error) {
+	close = func() {}
+	if p.Repo != "" {
+		before, e := source.OpenGit(ctx, p.Repo, p.Base)
+		if e != nil {
+			return nil, nil, refs, close, e
+		}
+		after, e := source.OpenGit(ctx, p.Repo, p.Head)
+		if e != nil {
+			return nil, nil, refs, close, e
+		}
+		before, e = before.MergeBase(after)
+		if e != nil {
+			return nil, nil, refs, close, e
+		}
+		return before, after, [2]string{before.Revision(), after.Revision()}, close, nil
+	}
+	before, err := source.OpenDirectory(p.BaseDir)
+	if err != nil {
+		return nil, nil, refs, close, err
+	}
+	after, err := source.OpenDirectory(p.HeadDir)
+	if err != nil {
+		before.Close()
+		return nil, nil, refs, close, err
+	}
+	return before, after, [2]string{p.BaseDir, p.HeadDir}, func() { before.Close(); after.Close() }, nil
+}
+
+type goSnapshot interface {
+	Read(string) ([]byte, error)
+	Go([]string) ([]string, error)
+}
+
+func openConsumer(ctx context.Context, c Consumer) (goSnapshot, string, closer, error) {
+	if c.Ref != "" {
+		snapshot, err := source.OpenGit(ctx, c.Repo, c.Ref)
+		if err != nil {
+			return nil, "", func() {}, err
+		}
+		return snapshot, snapshot.Revision(), func() {}, nil
+	}
+	snapshot, err := source.OpenDirectory(c.Repo)
+	return snapshot, c.Repo, func() {
+		if snapshot != nil {
+			snapshot.Close()
+		}
+	}, err
+}
+
+func Run(ctx context.Context, c Config) (*Report, error) {
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	before, after, refs, close, err := openProvider(ctx, c.Provider)
+	if err != nil {
+		return nil, fmt.Errorf("open provider: %w", err)
+	}
+	defer close()
+	load := func(s source.Snapshot) (*contract.Document, error) {
+		data, err := s.Read(c.Provider.Spec)
+		if err != nil {
+			return nil, err
+		}
+		return contract.Parse(data)
+	}
+	old, err := load(before)
+	if err != nil {
+		return nil, fmt.Errorf("read base contract: %w", err)
+	}
+	next, err := load(after)
+	if err != nil {
+		return nil, fmt.Errorf("read head contract: %w", err)
+	}
+	changes := contract.Compare(old, next)
+	report := &Report{Spec: c.Provider.Spec, Base: refs[0], Head: refs[1], Changes: []contract.Change{}}
+	for _, key := range slices.Sorted(maps.Keys(changes)) {
+		report.Changes = append(report.Changes, changes[key]...)
+	}
+	if len(c.Provider.Docs) != 0 {
+		report.Documentation, err = review.Run(ctx, before, after, review.Options{
+			Spec: c.Provider.Spec, DocRoots: c.Provider.Docs, Mode: review.Links,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("review provider documentation: %w", err)
+		}
+	}
+	standard := importer.ForCompiler(token.NewFileSet(), "source", nil)
+	for _, target := range c.Consumers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		consumer, err := scanConsumer(ctx, target, standard, next, changes)
+		if err != nil {
+			return nil, fmt.Errorf("consumer %s: %w", target.Name, err)
+		}
+		report.Consumers = append(report.Consumers, consumer)
+	}
+	return report, nil
+}
+
+func scanConsumer(ctx context.Context, c Consumer, standard types.Importer, doc *contract.Document, changes map[string][]contract.Change) (ConsumerReport, error) {
+	tree, ref, close, err := openConsumer(ctx, c)
+	defer close()
+	result := ConsumerReport{Name: c.Name, Revision: ref, Findings: []Finding{}}
+	if err != nil || len(changes) == 0 {
+		return result, err
+	}
+	return scan(ctx, c, tree, standard, doc, changes, result)
+}

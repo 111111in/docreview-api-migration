@@ -1,0 +1,89 @@
+name: Review API documentation
+description: Find outdated API request examples and review migrations for registered Go clients.
+inputs:
+  repository-path:
+    description: Path to a checked-out Git repository containing both revisions.
+    required: false
+    default: '.'
+  base:
+    description: Target branch or commit to compare against.
+    required: true
+  head:
+    description: Proposed commit to review.
+    required: true
+  spec:
+    description: Repository-relative OpenAPI 3.1 file.
+    required: false
+    default: 'openapi.yaml'
+  docs:
+    description: Comma-separated repository-relative Markdown roots.
+    required: false
+    default: 'README.md,docs'
+  fail-on-findings:
+    description: Set to true to fail the check when an affected example or request is found.
+    required: false
+    default: 'false'
+  impact-config:
+    description: Optional migration configuration from a trusted checkout, relative to the Action or absolute.
+    required: false
+    default: ''
+outputs:
+  report-dir:
+    description: Directory containing the review or impact report and patches.
+    value: ${{ steps.review.outputs.report-dir }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+    - id: review
+      name: Analyze the PR and publish its summary
+      shell: bash
+      env:
+        REVIEWER: ${{ github.action_path }}
+        TARGET_REPO: ${{ inputs.repository-path }}
+        TARGET_BASE: ${{ inputs.base }}
+        TARGET_HEAD: ${{ inputs.head }}
+        TARGET_SPEC: ${{ inputs.spec }}
+        TARGET_DOCS: ${{ inputs.docs }}
+        IMPACT_CONFIG: ${{ inputs.impact-config }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        build_dir="$(mktemp -d "$RUNNER_TEMP/docreview.XXXXXX")"
+        report_dir="$build_dir/report"
+        binary="$build_dir/docreview"
+        if [ "${RUNNER_OS:-}" = "Windows" ]; then
+          binary="$binary.exe"
+        fi
+        printf 'report-dir=%s\n' "$report_dir" >> "$GITHUB_OUTPUT"
+        case "$TARGET_REPO" in
+          /*) repo="$TARGET_REPO" ;;
+          *)  repo="$GITHUB_WORKSPACE/$TARGET_REPO" ;;
+        esac
+        args=()
+        case "$FAIL_ON_FINDINGS" in
+          true) args+=(-fail-on-findings) ;;
+          false) ;;
+          *) echo 'fail-on-findings must be true or false' >&2; exit 2 ;;
+        esac
+        cd "$REVIEWER"
+        go build -trimpath -o "$binary" ./cmd/docreview
+        status=0
+        if [ -n "${IMPACT_CONFIG:-}" ]; then
+          GOROOT="$(GOTOOLCHAIN=local go env GOROOT)"
+          export GOROOT
+          report=impact.md
+          "$binary" impact -config "$IMPACT_CONFIG" -repo "$repo" -base "$TARGET_BASE" \
+            -head "$TARGET_HEAD" -out "$report_dir" "${args[@]}" || status=$?
+        else
+          report=review.md
+          "$binary" analyze -repo "$repo" -base "$TARGET_BASE" -head "$TARGET_HEAD" \
+            -spec "$TARGET_SPEC" -docs "$TARGET_DOCS" -mode links -out "$report_dir" \
+            "${args[@]}" || status=$?
+        fi
+        if [ -f "$report_dir/$report" ]; then
+          cat "$report_dir/$report" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$status"

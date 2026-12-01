@@ -1,0 +1,32 @@
+{
+  "provider": {
+    "base_dir": "provider/base",
+    "head_dir": "provider/head",
+    "spec": "openapi.yaml",
+    "docs": [
+      "README.md"
+    ]
+  },
+  "consumers": [
+    {
+      "name": "event-cli",
+      "repo": "event-cli",
+      "roots": [
+        "."
+      ],
+      "origin_parameters": [
+        "svixURL"
+      ]
+    },
+    {
+      "name": "weekly-report",
+      "repo": "weekly-report",
+      "roots": [
+        "."
+      ],
+      "origin_parameters": [
+        "svixURL"
+      ]
+    }
+  ]
+}

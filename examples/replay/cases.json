@@ -1,0 +1,2105 @@
+{
+  "name": "校园接口与通用 API 变更 · 人工构造场景",
+  "cases": [
+    {
+      "id": "required-explicit",
+      "note": "明确写出接口。新增必填字段有可用示例。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 4,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "curl-template-parameter",
+      "note": "curl 使用实际事件 ID，映射到含路径参数的契约。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request\n\n```bash\ncurl -X POST 'https://example.test/events/spring/registrations' \\\n  --json '{\"name\":\"Ada\"}'\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 5,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "operation-id",
+      "note": "请求示例在章节下，只能从父级标题读到 operationId。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Register a visitor (`registerAttendee`)\n\n### Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 6,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "context-summary",
+      "note": "沿父级标题的多个领域词定位接口。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Register campus event attendee\n\n### Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 6,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "already-updated",
+      "note": "head 文档已经包含新字段。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\",\"contactEmail\":\"ada@example.test\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "same-field-other-route",
+      "note": "相同请求字段出现在未改变的登录接口。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /sessions`\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "same-field-context-control",
+      "note": "只在父级标题里关联到未改变的登录接口。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Sign in (`createSession`)\n\n### Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "ignore-response",
+      "note": "同一接口下的返回值示例属于响应。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## POST /events/{eventId}/registrations\n\n### Response JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "already-invalid",
+      "note": "旧契约已经要求 name。此片段在变更之前就失效。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "no-example",
+      "note": "新字段需要人工选择值，规范没有示例。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 4,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": false
+        }
+      ]
+    },
+    {
+      "id": "invalid-example",
+      "note": "规范附带的值无法通过 email 格式校验。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "example": "invalid-address"
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 4,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": false
+        }
+      ]
+    },
+    {
+      "id": "enum-tightened",
+      "note": "状态从两个可用值缩小到一个。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "draft",
+                  "ready"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "status"
+            ]
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ready"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "status"
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\",\"status\":\"draft\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 4,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "removed-with-open-object",
+      "note": "字段从规范删除，但开放对象继续允许未知字段。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "legacyCode": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\",\"legacyCode\":\"old\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 4,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "type-changed",
+      "note": "字段值改为整数，根据契约示例修正。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "count"
+            ]
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "example": 3
+              }
+            },
+            "required": [
+              "name",
+              "count"
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\",\"count\":\"3\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 4,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "enum-still-valid",
+      "note": "枚举收紧，但现有示例已符合新枚举。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "draft",
+                  "ready"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "status"
+            ]
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ready"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "status"
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\",\"status\":\"ready\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "schema-unchanged",
+      "note": "同一份契约回放没有变化。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "malformed-json",
+      "note": "无效的 JSON 不能生成安全补丁。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "semantic-ambiguity",
+      "note": "两条接口共享 card，各自是通勤卡和停车卡。Public transit 是通勤卡的语义线索。",
+      "before": {
+        "POST /cards/commute": {
+          "id": "issueCommuteCard",
+          "summary": "Issue commuter pass for bus and rail",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /cards/parking": {
+          "id": "issueParkingCard",
+          "summary": "Issue parking garage permit",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /cards/commute": {
+          "id": "issueCommuteCard",
+          "summary": "Issue commuter pass for bus and rail",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /cards/parking": {
+          "id": "issueParkingCard",
+          "summary": "Issue parking garage permit",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Public transit card\n\n### Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 6,
+          "operation": "POST /cards/commute",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "unknown-explicit-route",
+      "note": "显式未知 URL 应拒绝关联，不能根据同一段文字猜测。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## registerAttendee\n\n### `POST /unknown` 请求\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "unsafe-shell-quoting",
+      "note": "规范示例中有单引号；保留原来的静态 shell 引号。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string",
+                "example": "O'Reilly"
+              }
+            },
+            "required": [
+              "name",
+              "note"
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request\n\n```bash\ncurl -X POST 'https://example.test/events/spring/registrations' \\\n  --json '{\"name\":\"Ada\"}'\n```\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 5,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": false
+        }
+      ]
+    },
+    {
+      "id": "two-files-one-interface",
+      "note": "一个接口同时影响快速开始与分章节文档。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "README.md": "## Request\n\n```bash\ncurl -X POST 'https://example.test/events/spring/registrations' \\\n  --json '{\"name\":\"Ada\"}'\n```\n",
+        "docs/guide.md": "## 报名（registerAttendee）\n\n### Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "README.md",
+          "line": 5,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        },
+        {
+          "file": "docs/guide.md",
+          "line": 6,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "composition-unsupported",
+      "note": "顶层组合 schema 保留略过，避免把字段迁移误报成删除。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "allOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "contactEmail": {
+                    "type": "string",
+                    "format": "email",
+                    "examples": [
+                      "guest@example.test"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "contactEmail"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\n\n```json\n{\"name\":\"Ada\"}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "static-route-precedence",
+      "note": "具体路径优先于模板路径；当前事件接口未改变。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /events/current/registrations": {
+          "id": "joinCurrent",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /events/current/registrations": {
+          "id": "joinCurrent",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request\n\n```bash\ncurl -X POST 'https://example.test/events/current/registrations' \\\n  --json '{\"name\":\"Ada\"}'\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "crlf-multiline",
+      "note": "CRLF 多行示例也能生成补丁。",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "docs/guide.md": "## Request for `POST /events/{eventId}/registrations`\r\n\r\n```json\r\n{\r\n  \"name\": \"Ada\"\r\n}\r\n```\r\n"
+      },
+      "expected": [
+        {
+          "file": "docs/guide.md",
+          "line": 4,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "linked-anchor",
+      "note": "The example has no endpoint. The anchor selects Registration and excludes the Session heading.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[API reference](../api/endpoints.md#registration)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Registration\n\nPOST /events/{eventId}/registrations\n\n## Session\n\nPOST /sessions\n"
+      },
+      "expected": [
+        {
+          "file": "guides/submit.md",
+          "line": 8,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "linked-two-hops",
+      "note": "The endpoint appears in a linked contract after one intermediate page.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[API reference](../api/endpoints.md#registration)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Registration\n\n[API contract](contract.md#register)\n",
+        "api/contract.md": "## Register\n\nPOST /events/{eventId}/registrations\n"
+      },
+      "expected": [
+        {
+          "file": "guides/submit.md",
+          "line": 8,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "linked-operation-id",
+      "note": "The referenced anchor names the OpenAPI operation ID instead of the URL.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[API reference](../api/endpoints.md#registration)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Registration\n\noperationId: `registerAttendee`\n"
+      },
+      "expected": [
+        {
+          "file": "guides/submit.md",
+          "line": 8,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "linked-same-file",
+      "note": "A request example points to an anchor later in the same document.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[API reference](#registration)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n\n## Registration\n\nPOST /events/{eventId}/registrations\n"
+      },
+      "expected": [
+        {
+          "file": "guides/submit.md",
+          "line": 8,
+          "operation": "POST /events/{eventId}/registrations",
+          "repair": true
+        }
+      ]
+    },
+    {
+      "id": "linked-conflict",
+      "note": "Two distinct references point to different operations. Leave the request unresolved.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /sessions": {
+          "id": "createSession",
+          "summary": "Sign in and create a session",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[API reference](../api/endpoints.md#registration)\n[API reference](../api/endpoints.md#session)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Registration\n\nPOST /events/{eventId}/registrations\n\n## Session\n\nPOST /sessions\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "linked-cycle",
+      "note": "A pair of headings link back to each other without naming an endpoint.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[API reference](../api/endpoints.md#registration)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Registration\n\n[API reference](../guides/submit.md#submit-details)\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "linked-external",
+      "note": "HTTPS links are excluded even when a local file shares their path.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[API reference](https://example.test/api/endpoints.md#registration)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Registration\n\nPOST /events/{eventId}/registrations\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "linked-general-navigation",
+      "note": "A generic navigation link supplies no evidence about the request.",
+      "before": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /events/{eventId}/registrations": {
+          "id": "registerAttendee",
+          "summary": "Register campus event attendee",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Submit details\n\n[More information](../api/endpoints.md#registration)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Registration\n\nPOST /events/{eventId}/registrations\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "linked-ambiguous-card",
+      "note": "Two operations share card terminology. The guide points to the public transit reference.",
+      "before": {
+        "POST /cards/commute": {
+          "id": "issueCommuteCard",
+          "summary": "Issue commuter pass for bus and rail",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /cards/parking": {
+          "id": "issueParkingCard",
+          "summary": "Issue parking garage permit",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "after": {
+        "POST /cards/commute": {
+          "id": "issueCommuteCard",
+          "summary": "Issue commuter pass for bus and rail",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "contactEmail": {
+                "type": "string",
+                "format": "email",
+                "examples": [
+                  "guest@example.test"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "contactEmail"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "POST /cards/parking": {
+          "id": "issueParkingCard",
+          "summary": "Issue parking garage permit",
+          "body": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "docs": {
+        "guides/submit.md": "# Public transit card\n\n[API reference](../api/endpoints.md#travel-card)\n\n## Request JSON\n\n```json\n{\"name\":\"Ada\"}\n```\n",
+        "api/endpoints.md": "## Travel card\n\nPOST /cards/commute\n\n## Garage card\n\nPOST /cards/parking\n"
+      },
+      "expected": [
+        {
+          "file": "guides/submit.md",
+          "line": 8,
+          "operation": "POST /cards/commute",
+          "repair": true
+        }
+      ]
+    }
+  ]
+}

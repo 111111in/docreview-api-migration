@@ -1,0 +1,453 @@
+{
+  "name": "Dropbox Sign field projections with maintainer-corrected request labels",
+  "cases": [
+    {
+      "id": "dropbox-create-embedded-old",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/SignatureRequestCreateEmbeddedRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "POST /signature_request/create_embedded": {
+          "id": "signatureRequestCreateEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "POST /signature_request/create_embedded": {
+          "id": "signatureRequestCreateEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for POST /signature_request/create_embedded\n\n```json\n{\"test_mode\":true,\"signer_experience\":{\"form_view\":\"disabled\"}}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "samples/request.md",
+          "line": 4,
+          "operation": "POST /signature_request/create_embedded",
+          "repair": true,
+          "expected_body": {
+            "test_mode": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "dropbox-create-embedded-updated",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/SignatureRequestCreateEmbeddedRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "POST /signature_request/create_embedded": {
+          "id": "signatureRequestCreateEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "POST /signature_request/create_embedded": {
+          "id": "signatureRequestCreateEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for POST /signature_request/create_embedded\n\n```json\n{\"test_mode\":true}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "dropbox-create-embedded-template-old",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/SignatureRequestCreateEmbeddedWithTemplateRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "POST /signature_request/create_embedded_with_template": {
+          "id": "signatureRequestCreateEmbeddedWithTemplate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "POST /signature_request/create_embedded_with_template": {
+          "id": "signatureRequestCreateEmbeddedWithTemplate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for POST /signature_request/create_embedded_with_template\n\n```json\n{\"test_mode\":true,\"signer_experience\":{\"form_view\":\"disabled\"}}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "samples/request.md",
+          "line": 4,
+          "operation": "POST /signature_request/create_embedded_with_template",
+          "repair": true,
+          "expected_body": {
+            "test_mode": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "dropbox-create-embedded-template-updated",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/SignatureRequestCreateEmbeddedWithTemplateRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "POST /signature_request/create_embedded_with_template": {
+          "id": "signatureRequestCreateEmbeddedWithTemplate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "POST /signature_request/create_embedded_with_template": {
+          "id": "signatureRequestCreateEmbeddedWithTemplate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for POST /signature_request/create_embedded_with_template\n\n```json\n{\"test_mode\":true}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "dropbox-edit-embedded-old",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/SignatureRequestEditEmbeddedRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "PUT /signature_request/edit_embedded/{signature_request_id}": {
+          "id": "signatureRequestEditEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "PUT /signature_request/edit_embedded/{signature_request_id}": {
+          "id": "signatureRequestEditEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for PUT /signature_request/edit_embedded/{signature_request_id}\n\n```json\n{\"test_mode\":true,\"signer_experience\":{\"form_view\":\"disabled\"}}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "samples/request.md",
+          "line": 4,
+          "operation": "PUT /signature_request/edit_embedded/{signature_request_id}",
+          "repair": true,
+          "expected_body": {
+            "test_mode": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "dropbox-edit-embedded-updated",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/SignatureRequestEditEmbeddedRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "PUT /signature_request/edit_embedded/{signature_request_id}": {
+          "id": "signatureRequestEditEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "PUT /signature_request/edit_embedded/{signature_request_id}": {
+          "id": "signatureRequestEditEmbedded",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for PUT /signature_request/edit_embedded/{signature_request_id}\n\n```json\n{\"test_mode\":true}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "dropbox-create-template-old",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/TemplateCreateRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "POST /template/create": {
+          "id": "templateCreate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "POST /template/create": {
+          "id": "templateCreate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for POST /template/create\n\n```json\n{\"test_mode\":true,\"signer_experience\":{\"form_view\":\"disabled\"}}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "samples/request.md",
+          "line": 4,
+          "operation": "POST /template/create",
+          "repair": true,
+          "expected_body": {
+            "test_mode": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "dropbox-create-template-updated",
+      "source": "https://github.com/hellosign/hellosign-openapi/blob/8f1d2ed61fa6c32ece466e6db0dabc06d5f54472/examples/json/TemplateCreateRequest.json",
+      "note": "Field projection of the official request updated by #530. Public document contract: https://github.com/hellosign/hellosign-openapi/blob/31d1f322a8733cc24325c3c61b5e60873750c21f/openapi.yaml",
+      "before": {
+        "POST /template/create": {
+          "id": "templateCreate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              },
+              "signer_experience": {
+                "type": "object",
+                "properties": {
+                  "form_view": {
+                    "enum": [
+                      "disabled",
+                      "enabled",
+                      "enabled_by_default",
+                      "forced"
+                    ],
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "after": {
+        "POST /template/create": {
+          "id": "templateCreate",
+          "body": {
+            "type": "object",
+            "properties": {
+              "test_mode": {
+                "default": false,
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "docs": {
+        "samples/request.md": "## Request for POST /template/create\n\n```json\n{\"test_mode\":true}\n```\n"
+      },
+      "expected": []
+    }
+  ]
+}

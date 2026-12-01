@@ -1,0 +1,32 @@
+openapi: 3.1.0
+info: {title: Event search, version: 1.0}
+paths:
+  /api/v1/app/{app_id}/msg/search:
+    post:
+      operationId: searchMessages
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                event_types:
+                  type: array
+                  items: {type: string}
+                with_content: {type: boolean}
+      responses:
+        '200': {description: Events matching the filter}
+  /api/v1/app/{app_id}/exports:
+    post:
+      operationId: exportEvents
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                event_types:
+                  type: array
+                  items: {type: string}
+      responses:
+        '200': {description: Export receipt}

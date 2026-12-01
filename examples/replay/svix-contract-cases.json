@@ -1,0 +1,456 @@
+{
+  "name": "Svix public contract changes with authored request examples",
+  "cases": [
+    {
+      "id": "svix-2749-explicit-rename",
+      "source": "https://github.com/svix/svix-webhooks/commit/98b0637bbd8d795bd69a232a749ecbc48be718c3",
+      "note": "The request fields event_types and with_content changed spelling. Preserve the event filter and true flag.",
+      "before": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "event_types": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "with_content": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "after": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "eventTypes": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "withContent": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "docs": {
+        "guides/example.md": "## Request for POST /api/v1/app/{app_id}/msg/search\n\n```json\n{\"event_types\":[\"invoice.paid\"],\"with_content\":true,\"limit\":10}\n```\n"
+      },
+      "expected": [
+        {
+          "file": "guides/example.md",
+          "line": 4,
+          "operation": "POST /api/v1/app/{app_id}/msg/search",
+          "repair": true,
+          "expected_body": {
+            "eventTypes": [
+              "invoice.paid"
+            ],
+            "limit": 10,
+            "withContent": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "svix-2749-linked-rename",
+      "source": "https://github.com/svix/svix-webhooks/commit/98b0637bbd8d795bd69a232a749ecbc48be718c3",
+      "note": "The same upstream change is exercised with a guide that links to the endpoint location.",
+      "before": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "event_types": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "with_content": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "after": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "eventTypes": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "withContent": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "docs": {
+        "guides/example.md": "# Filter delivered events\n\n[API reference](../reference/messages.md#filter-options)\n\n## Request JSON\n\n```json\n{\"event_types\":[\"invoice.paid\"],\"with_content\":true,\"limit\":10}\n```\n",
+        "reference/messages.md": "## Filter options\n\nPOST /api/v1/app/{app_id}/msg/search\n"
+      },
+      "expected": [
+        {
+          "file": "guides/example.md",
+          "line": 8,
+          "operation": "POST /api/v1/app/{app_id}/msg/search",
+          "repair": true,
+          "expected_body": {
+            "eventTypes": [
+              "invoice.paid"
+            ],
+            "limit": 10,
+            "withContent": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "svix-2749-current-sample",
+      "source": "https://github.com/svix/svix-webhooks/commit/98b0637bbd8d795bd69a232a749ecbc48be718c3",
+      "note": "The projected consumer sample already uses the new names.",
+      "before": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "event_types": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "with_content": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "after": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "eventTypes": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "withContent": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "docs": {
+        "guides/example.md": "## Request for POST /api/v1/app/{app_id}/msg/search\n\n```json\n{\"eventTypes\":[\"invoice.paid\"],\"withContent\":true,\"limit\":10}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "svix-2777-nullable-widening",
+      "source": "https://github.com/svix/svix-webhooks/commit/fcc5f145cd7da6eb1fc36389c7794977f39cf6d0",
+      "note": "Allowing null in optional fields keeps prior concrete values valid.",
+      "before": {
+        "POST /api/v1/app": {
+          "id": "v1.application.create",
+          "body": {
+            "properties": {
+              "name": {
+                "example": "My first application",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "uid": {
+                "example": "unique-identifier",
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                "type": "string"
+              },
+              "throttleRate": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          }
+        }
+      },
+      "after": {
+        "POST /api/v1/app": {
+          "id": "v1.application.create",
+          "body": {
+            "properties": {
+              "name": {
+                "example": "My first application",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "uid": {
+                "example": "unique-identifier",
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "throttleRate": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          }
+        }
+      },
+      "docs": {
+        "guides/example.md": "## Request for POST /api/v1/app\n\n```json\n{\"name\":\"Store\",\"uid\":\"store\",\"throttleRate\":10}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "svix-2782-existing-single-send",
+      "source": "https://github.com/svix/svix-webhooks/commit/fea60933bdf4dc10a47ce14ae132acaf18fc305c",
+      "note": "A newly added batch operation leaves this single-message request intact.",
+      "before": {
+        "POST /api/v1/app/{app_id}/msg": {
+          "id": "v1.message.create",
+          "body": {
+            "properties": {
+              "eventType": {
+                "example": "user.signup",
+                "maxLength": 256,
+                "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                "type": "string"
+              },
+              "payload": {
+                "additionalProperties": true,
+                "example": {
+                  "type": "user.created",
+                  "email": "test@example.com",
+                  "username": "test_user"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "eventType",
+              "payload"
+            ],
+            "type": "object"
+          }
+        }
+      },
+      "after": {
+        "POST /api/v1/app/{app_id}/msg": {
+          "id": "v1.message.create",
+          "body": {
+            "properties": {
+              "eventType": {
+                "example": "user.signup",
+                "maxLength": 256,
+                "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                "type": "string"
+              },
+              "payload": {
+                "additionalProperties": true,
+                "example": {
+                  "type": "user.created",
+                  "email": "test@example.com",
+                  "username": "test_user"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "eventType",
+              "payload"
+            ],
+            "type": "object"
+          }
+        }
+      },
+      "docs": {
+        "guides/example.md": "## Request for POST /api/v1/app/{app_id}/msg\n\n```json\n{\"eventType\":\"invoice.paid\",\"payload\":{}}\n```\n"
+      },
+      "expected": []
+    },
+    {
+      "id": "svix-2749-unrelated-search-options",
+      "source": "https://github.com/svix/svix-webhooks/commit/98b0637bbd8d795bd69a232a749ecbc48be718c3",
+      "note": "Only the unaffected limit field is present in the consumer payload.",
+      "before": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "event_types": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "with_content": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "after": {
+        "POST /api/v1/app/{app_id}/msg/search": {
+          "id": "v1.message.search",
+          "body": {
+            "properties": {
+              "eventTypes": {
+                "items": {
+                  "example": "user.signup",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9\\-_.]+$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "withContent": {
+                "default": false,
+                "type": "boolean"
+              },
+              "limit": {
+                "format": "uint64",
+                "maximum": 250,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "docs": {
+        "guides/example.md": "## Request for POST /api/v1/app/{app_id}/msg/search\n\n```json\n{\"limit\":10}\n```\n"
+      },
+      "expected": []
+    }
+  ]
+}
