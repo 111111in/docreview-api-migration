@@ -107,9 +107,3 @@ go run ./cmd/docreview replay -cases examples/replay/svix-git-cases.json -out ou
 ~~~
 
 已有包含这些提交的完整 Git 仓库时，可直接使用对应路径。每个 Git 回放案例的输入包含 `repo`、`base`、`head`、`spec` 和 `docs`，文档标注引用 head 的行号。
-
-### 面试演示顺序
-
-1. 用报名接口 PR 展示两个告警和修复，应用补丁后重跑为零发现。
-2. 展示 Svix 的真实字段改名，沿文档链接定位示例，解释为什么修复必须保留消费者提供的值。
-3. 对照评测结果，说明哪些情况可以由链接证据确定，哪些歧义需要调用模型。
