@@ -28,9 +28,15 @@ type Provider struct {
 
 type Consumer struct {
 	impact.Consumer
-	GitHub string `json:"github,omitempty"`
-	Branch string `json:"branch,omitempty"`
-	Fetch  bool   `json:"fetch,omitempty"`
+	GitHub string          `json:"github,omitempty"`
+	Branch string          `json:"branch,omitempty"`
+	Fetch  bool            `json:"fetch,omitempty"`
+	Checks []RequiredCheck `json:"required_checks,omitempty"`
+}
+
+type RequiredCheck struct {
+	Name string `json:"name"`
+	App  string `json:"app"`
 }
 
 var (
@@ -102,8 +108,8 @@ func (c Config) validate() error {
 		names[name] = true
 		switch {
 		case target.GitHub == "":
-			if target.Ref == "" || target.Branch != "" || target.Fetch {
-				return fmt.Errorf("local consumer %q requires ref", target.Name)
+			if target.Ref == "" || target.Branch != "" || target.Fetch || len(target.Checks) != 0 {
+				return fmt.Errorf("local consumer %q requires ref and GitHub checks need a GitHub target", target.Name)
 			}
 		default:
 			key := strings.ToLower(target.GitHub) + ":" + target.Branch
@@ -113,6 +119,24 @@ func (c Config) validate() error {
 			}
 			targets[key] = true
 		}
+		if err := validateChecks(target.Checks); err != nil {
+			return fmt.Errorf("consumer %q: %w", target.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateChecks(checks []RequiredCheck) error {
+	if len(checks) > 12 {
+		return fmt.Errorf("at most 12 required checks can be registered")
+	}
+	seen := make(map[RequiredCheck]bool)
+	for _, check := range checks {
+		if strings.TrimSpace(check.Name) == "" || len(check.Name) > 128 ||
+			strings.ContainsAny(check.Name, "\r\n\t") || !namePattern.MatchString(check.App) || seen[check] {
+			return fmt.Errorf("required checks need a unique name and GitHub App slug")
+		}
+		seen[check] = true
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -24,6 +25,7 @@ func NewHandler(config Config, worker *Worker, secret, reviewerToken string) htt
 	mux.HandleFunc("GET /migrations/{id}", h.reviewer(h.get))
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/patch", h.reviewer(h.patch))
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/report", h.reviewer(h.report))
+	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/checks", h.reviewer(h.checks))
 	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/approve", h.reviewer(h.approve))
 	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/retry", h.reviewer(h.retry))
 	return mux
@@ -128,6 +130,7 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		Report          string  `json:"report_url,omitempty"`
 		Patch           string  `json:"patch_url,omitempty"`
 		Draft           string  `json:"draft_url,omitempty"`
+		Checks          string  `json:"checks_url,omitempty"`
 		Attempts        int     `json:"analysis_attempts"`
 		PublishAttempts int     `json:"publish_attempts"`
 		Error           string  `json:"error,omitempty"`
@@ -143,6 +146,9 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		}
 		if job.Patch != "" && job.Tree != "" {
 			v.Patch = path + "/patch"
+		}
+		if job.DraftURL != "" && job.Target != nil && len(job.Target.Checks) > 0 {
+			v.Checks = path + "/checks"
 		}
 		jobs = append(jobs, v)
 	}
@@ -207,6 +213,35 @@ func (h handler) report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sendJSON(w, http.StatusOK, job.Report)
+}
+
+func (h handler) checks(w http.ResponseWriter, r *http.Request) {
+	job, err := h.job(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if job.DraftURL == "" || job.Target == nil {
+		fail(w, errNotFound)
+		return
+	}
+	if h.worker.publisher == nil {
+		fail(w, errPublishUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	result, err := h.worker.publisher.draftValidation(ctx, job)
+	if err != nil {
+		if errors.Is(err, errConflict) {
+			fail(w, err)
+		} else {
+			slog.Warn("could not read downstream checks", "job", job.Name, "error", err)
+			http.Error(w, "downstream checks unavailable", http.StatusBadGateway)
+		}
+		return
+	}
+	sendJSON(w, http.StatusOK, result)
 }
 
 func (h handler) approve(w http.ResponseWriter, r *http.Request) {

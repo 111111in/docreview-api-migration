@@ -1,0 +1,138 @@
+package migration
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	"docreview/internal/contract"
+	"docreview/internal/impact"
+)
+
+type GateReport struct {
+	Ready       bool              `json:"ready"`
+	Provider    string            `json:"provider"`
+	Spec        string            `json:"spec"`
+	Base        string            `json:"merge_base"`
+	Head        string            `json:"head"`
+	Retirements []contract.Change `json:"retirements"`
+	Consumers   []GateConsumer    `json:"consumers"`
+}
+
+type GateConsumer struct {
+	Name       string           `json:"name"`
+	Repository string           `json:"repository,omitempty"`
+	Branch     string           `json:"branch,omitempty"`
+	Revision   string           `json:"revision,omitempty"`
+	Requests   int              `json:"matched_retiring_requests"`
+	Findings   []impact.Finding `json:"findings,omitempty"`
+	Checks     []CheckResult    `json:"checks,omitempty"`
+	Blockers   []string         `json:"blockers,omitempty"`
+}
+
+func CheckRetirement(ctx context.Context, config Config, base, head, githubToken string) (*GateReport, error) {
+	return checkRetirement(ctx, config, base, head, newGitHub(githubToken))
+}
+
+func checkRetirement(ctx context.Context, config Config, base, head string, g *github) (*GateReport, error) {
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
+	if !shaPattern.MatchString(base) || !shaPattern.MatchString(head) {
+		return nil, fmt.Errorf("retirement gate requires full base and head Git SHAs")
+	}
+	scanner, err := impact.Prepare(ctx, impact.Provider{
+		Repo: config.Provider.Repo, Base: base, Head: head, Spec: config.Provider.Spec,
+	}, func(change contract.Change) bool {
+		switch change.Kind {
+		case contract.Removed, contract.Renamed, contract.PossibleRename:
+			return true
+		default:
+			return false
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	provider := scanner.Report
+	report := &GateReport{Ready: true, Provider: config.Provider.GitHub, Spec: provider.Spec,
+		Base: provider.Base, Head: provider.Head, Retirements: provider.Changes, Consumers: []GateConsumer{}}
+	if len(report.Retirements) == 0 {
+		return report, nil
+	}
+	for _, target := range config.Consumers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		result := g.gateConsumer(ctx, scanner, target)
+		report.Consumers = append(report.Consumers, result)
+	}
+	for i := range report.Consumers {
+		result := &report.Consumers[i]
+		if len(result.Blockers) == 0 {
+			current, err := g.branchRevision(ctx, "/repos/"+result.Repository, result.Branch)
+			switch {
+			case err != nil:
+				slog.Warn("retirement branch could not be confirmed", "consumer", result.Name, "error", err)
+				result.Blockers = append(result.Blockers, "branch_revision_unavailable")
+			case current != result.Revision:
+				result.Blockers = append(result.Blockers, "branch_changed_during_check")
+			}
+		}
+		report.Ready = report.Ready && len(result.Blockers) == 0
+	}
+	return report, nil
+}
+
+func (g *github) gateConsumer(ctx context.Context, scanner *impact.Scanner, target Consumer) GateConsumer {
+	result := GateConsumer{Name: target.Name, Repository: target.GitHub, Branch: target.Branch}
+	block := func(reason string, err error) GateConsumer {
+		result.Blockers = append(result.Blockers, reason)
+		if err != nil {
+			slog.Warn("retirement evidence unavailable", "consumer", target.Name, "reason", reason, "error", err)
+		}
+		return result
+	}
+	if target.GitHub == "" || len(target.Checks) == 0 {
+		return block("github_branch_and_required_checks_not_configured", nil)
+	}
+	repo := "/repos/" + target.GitHub
+	revision, err := g.branchRevision(ctx, repo, target.Branch)
+	if err != nil {
+		return block("branch_revision_unavailable", err)
+	}
+	result.Revision = revision
+	if target.Fetch {
+		fetched, err := consumerRevision(ctx, &target)
+		if err != nil {
+			return block("downstream_fetch_failed", err)
+		}
+		if fetched != revision {
+			return block("branch_changed_during_check", nil)
+		}
+	}
+	target.Ref = revision
+	consumer, err := scanner.Scan(ctx, target.Consumer)
+	if err != nil {
+		return block("downstream_scan_failed", err)
+	}
+	result.Requests, result.Findings = consumer.ChangedRequests, consumer.Findings
+	if len(consumer.Warnings) > 0 {
+		slog.Warn("retirement scan is incomplete", "consumer", target.Name, "warnings", consumer.Warnings)
+		result.Blockers = append(result.Blockers, "scan_incomplete")
+	}
+	if consumer.ChangedRequests == 0 {
+		result.Blockers = append(result.Blockers, "no_statically_identified_request_to_retiring_operations")
+	}
+	if len(consumer.Findings) > 0 {
+		result.Blockers = append(result.Blockers, "legacy_or_ambiguous_requests")
+	}
+	result.Checks, err = g.requiredChecks(ctx, repo, revision, target.Checks)
+	if err != nil {
+		return block("checks_unavailable", err)
+	}
+	if !allPassed(result.Checks) {
+		result.Blockers = append(result.Blockers, "required_checks_not_passed")
+	}
+	return result
+}

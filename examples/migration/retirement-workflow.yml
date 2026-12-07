@@ -1,0 +1,61 @@
+name: API field retirement
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  retirement:
+    name: DocReview retirement
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the trusted upstream base and registry
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: provider
+      - name: Check out DocReview
+        uses: actions/checkout@v6
+        with:
+          repository: 111111in/docreview-api-migration
+          ref: REPLACE_WITH_DOCREVIEW_COMMIT_SHA
+          persist-credentials: false
+          path: docreview
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: docreview/go.mod
+          cache: false
+      - name: Fetch the PR and registered public consumers
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          git -C provider fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          mkdir -p consumers
+          registry=provider/.docreview/retirement.json
+          jq -er '.consumers[] | [.name, .github] | @tsv' "$registry" > consumers/registry.tsv
+          while IFS=$'\t' read -r name repository; do
+            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]
+            [[ "$repository" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]
+            git clone --bare -- "https://github.com/$repository.git" "consumers/$name"
+          done < consumers/registry.tsv
+      - name: Verify retirement evidence
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          go -C docreview build -trimpath -o "$RUNNER_TEMP/docreview" ./cmd/docreview
+          "$RUNNER_TEMP/docreview" gate \
+            -config provider/.docreview/retirement.json -repo provider \
+            -base "$BASE_SHA" -head "$HEAD_SHA" -out retirement.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: docreview-retirement
+          path: retirement.json
+          if-no-files-found: ignore
