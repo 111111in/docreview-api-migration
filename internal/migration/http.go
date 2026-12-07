@@ -1,0 +1,287 @@
+package migration
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+)
+
+func NewHandler(config Config, worker *Worker, secret, reviewerToken string) http.Handler {
+	h := handler{config: config, worker: worker, secret: []byte(secret), token: reviewerToken}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("POST /webhooks/github", h.webhook)
+	mux.HandleFunc("GET /migrations", h.reviewer(h.list))
+	mux.HandleFunc("GET /migrations/{id}", h.reviewer(h.get))
+	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/patch", h.reviewer(h.patch))
+	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/report", h.reviewer(h.report))
+	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/approve", h.reviewer(h.approve))
+	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/retry", h.reviewer(h.retry))
+	return mux
+}
+
+type handler struct {
+	config Config
+	worker *Worker
+	secret []byte
+	token  string
+}
+
+func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
+	const maxBody = 2 << 20
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			http.Error(w, "delivery too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid delivery", http.StatusBadRequest)
+		return
+	}
+	prefix, signature, _ := strings.Cut(r.Header.Get("X-Hub-Signature-256"), "=")
+	mac := hmac.New(sha256.New, h.secret)
+	mac.Write(body)
+	received, err := hex.DecodeString(signature)
+	if len(h.secret) == 0 || prefix != "sha256" || err != nil || !hmac.Equal(mac.Sum(nil), received) {
+		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
+		return
+	}
+	if r.Header.Get("X-GitHub-Event") != "pull_request" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var event struct {
+		Action      string
+		Number      int
+		PullRequest githubPull `json:"pull_request"`
+		Repository  struct {
+			FullName string `json:"full_name"`
+		}
+	}
+	if err := json.Unmarshal(body, &event); err != nil {
+		http.Error(w, "invalid pull request payload", http.StatusBadRequest)
+		return
+	}
+	if !strings.EqualFold(event.Repository.FullName, h.config.Provider.GitHub) ||
+		!slices.Contains([]string{"opened", "synchronize", "reopened", "edited"}, event.Action) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	p := Pull{Repository: h.config.Provider.GitHub, Number: event.Number,
+		Base: event.PullRequest.Base.SHA, Head: event.PullRequest.Head.SHA}
+	if p.Number <= 0 || !shaPattern.MatchString(p.Head) || !shaPattern.MatchString(p.Base) {
+		http.Error(w, "PR number and full base/head SHAs are required", http.StatusBadRequest)
+		return
+	}
+	id, created, err := h.worker.store.enqueue(p, h.config)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	h.worker.notify()
+	status := http.StatusOK
+	if created {
+		status = http.StatusAccepted
+	}
+	w.Header().Set("Location", "/migrations/"+id)
+	sendJSON(w, status, map[string]any{"id": id, "created": created})
+}
+
+func (h handler) reviewer(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || h.token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(h.token)) != 1 {
+			http.Error(w, "reviewer authorization required", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next(w, r)
+	}
+}
+
+func (h handler) list(w http.ResponseWriter, _ *http.Request) {
+	sendJSON(w, http.StatusOK, h.worker.store.list())
+}
+
+func (h handler) get(w http.ResponseWriter, r *http.Request) {
+	m, err := h.worker.store.get(r.PathValue("id"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	type view struct {
+		Name            string  `json:"name"`
+		Status          Status  `json:"status"`
+		Revision        string  `json:"revision,omitempty"`
+		PatchSHA        string  `json:"patch_sha256,omitempty"`
+		PatchedTree     string  `json:"patched_tree,omitempty"`
+		Report          string  `json:"report_url,omitempty"`
+		Patch           string  `json:"patch_url,omitempty"`
+		Draft           string  `json:"draft_url,omitempty"`
+		Attempts        int     `json:"analysis_attempts"`
+		PublishAttempts int     `json:"publish_attempts"`
+		Error           string  `json:"error,omitempty"`
+		Audit           []Audit `json:"audit"`
+	}
+	jobs := make([]view, 0, len(m.Jobs))
+	for _, job := range m.Jobs {
+		v := view{Name: job.Name, Status: job.Status, Revision: job.Revision, PatchSHA: job.PatchSHA, PatchedTree: job.Tree,
+			Draft: job.DraftURL, Attempts: job.Attempts, PublishAttempts: job.PublishAttempts, Error: job.Error, Audit: job.Audit}
+		path := "/migrations/" + m.ID + "/jobs/" + job.Name
+		if len(job.Report) > 0 {
+			v.Report = path + "/report"
+		}
+		if job.Patch != "" && job.Tree != "" {
+			v.Patch = path + "/patch"
+		}
+		jobs = append(jobs, v)
+	}
+	sendJSON(w, http.StatusOK, struct {
+		ID      string    `json:"id"`
+		Pull    Pull      `json:"pull_request"`
+		Created time.Time `json:"created_at"`
+		Jobs    []view    `json:"jobs"`
+	}{m.ID, m.Pull, m.Created, jobs})
+}
+
+func (h handler) job(r *http.Request) (*Job, error) {
+	m, err := h.worker.store.get(r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(m.Jobs, func(job Job) bool { return job.Name == r.PathValue("job") })
+	if i < 0 {
+		return nil, errNotFound
+	}
+	return &m.Jobs[i], nil
+}
+
+func (h handler) patch(w http.ResponseWriter, r *http.Request) {
+	job, err := h.job(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if job.Patch == "" || job.Tree == "" {
+		fail(w, errNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/x-diff; charset=utf-8")
+	w.Header().Set("Content-Disposition", "attachment; filename="+job.Name+".patch")
+	io.WriteString(w, job.Patch)
+}
+
+func (h handler) report(w http.ResponseWriter, r *http.Request) {
+	job, err := h.job(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if len(job.Report) == 0 {
+		fail(w, errNotFound)
+		return
+	}
+	sendJSON(w, http.StatusOK, job.Report)
+}
+
+func (h handler) approve(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Revision string `json:"revision"`
+		PatchSHA string `json:"patch_sha256"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF ||
+		!shaPattern.MatchString(request.Revision) || !idPattern.MatchString(request.PatchSHA) {
+		http.Error(w, "approval requires revision and patch_sha256", http.StatusBadRequest)
+		return
+	}
+	err := h.worker.store.edit(r.PathValue("id"), r.PathValue("job"), func(job *Job) error {
+		if job.Revision != request.Revision || job.PatchSHA != request.PatchSHA {
+			return errConflict
+		}
+		switch job.Status {
+		case Approved, PublishQueued, Publishing, PublishFailed, Published:
+			return nil
+		case Ready:
+			note := "reviewer approved " + job.PatchSHA + " at " + job.Revision
+			if job.Target == nil || job.Target.GitHub == "" {
+				job.transition(Approved, note)
+			} else {
+				if h.worker.publisher == nil {
+					return errPublishUnavailable
+				}
+				job.transition(PublishQueued, note)
+			}
+			return nil
+		default:
+			return errConflict
+		}
+	})
+	h.actionResult(w, err)
+}
+
+func (h handler) retry(w http.ResponseWriter, r *http.Request) {
+	err := h.worker.store.edit(r.PathValue("id"), r.PathValue("job"), func(job *Job) error {
+		switch job.Status {
+		case Failed:
+			job.Patch, job.PatchSHA, job.Tree, job.Report = "", "", "", nil
+			job.transition(Queued, "reviewer requested analysis retry")
+		case Stale:
+			job.Revision, job.Patch, job.PatchSHA, job.Tree, job.Report = "", "", "", "", nil
+			job.transition(Queued, "reviewer requested analysis of the current downstream revision")
+		case PublishFailed:
+			if h.worker.publisher == nil {
+				return errPublishUnavailable
+			}
+			job.transition(PublishQueued, "reviewer requested publication retry")
+		default:
+			return errConflict
+		}
+		job.Error = ""
+		return nil
+	})
+	h.actionResult(w, err)
+}
+
+func (h handler) actionResult(w http.ResponseWriter, err error) {
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	h.worker.notify()
+	w.WriteHeader(http.StatusAccepted)
+}
+
+var errPublishUnavailable = errors.New("GitHub publication is unavailable; configure DOCREVIEW_GITHUB_TOKEN")
+
+func fail(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, errConflict):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, errPublishUnavailable):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	default:
+		slog.Error("migration request failed", "error", err)
+		http.Error(w, "migration state unavailable", http.StatusInternalServerError)
+	}
+}
+
+func sendJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		slog.Debug("write migration response", "error", err)
+	}
+}

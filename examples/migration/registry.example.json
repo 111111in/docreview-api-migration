@@ -1,0 +1,27 @@
+{
+  "provider": {
+    "github": "your-org/event-api",
+    "repo": "../../repos/event-api",
+    "spec": "openapi.yaml",
+    "docs": ["README.md", "docs"],
+    "fetch": true
+  },
+  "consumers": [
+    {
+      "name": "event-cli",
+      "github": "your-org/event-cli",
+      "branch": "main",
+      "repo": "../../repos/event-cli",
+      "roots": ["."],
+      "hosts": ["api.example.test"],
+      "fetch": true
+    },
+    {
+      "name": "weekly-report",
+      "repo": "../../repos/weekly-report",
+      "ref": "main",
+      "roots": ["."],
+      "origin_parameters": ["svixURL"]
+    }
+  ]
+}

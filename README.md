@@ -1,6 +1,41 @@
 # DocReview · API 变更与迁移 Agent
 
-在合并接口 PR 前，找出受影响的 Markdown 调用示例，生成可审阅的补丁，并用新版接口契约验证补丁。结果包含接口变更、文档位置、定位依据和修复状态。主体用 Go 开发。
+DocReview 是一个 Go 编写的跨仓库 API 迁移 Agent。它从接口 PR 找到受影响的 Markdown 示例和 Go 调用方，为各仓库生成带证据的补丁，跟踪校验、人工审核和草稿 PR 发布。
+
+## 迁移服务
+
+在 Windows 项目根目录运行下面的命令。需要 Go 1.25 或更新版本以及 Git。
+
+~~~powershell
+.\examples\migration\demo.ps1
+~~~
+
+演示创建一套服务端和两个独立客户端，向实际运行的本地 HTTP 服务发送同一个签名 PR 事件，期间重启服务。预期只有一条迁移记录。`event-cli` 通过补丁校验并等待审批，`weekly-report` 的动态请求进入人工审核。脚本批准并应用 `event-cli` 的补丁，再用新版服务端验证事件过滤和独立导出行为。每次演示在 `out/migration-demo/` 下保存 `migration-result.json`、每个仓库的证据报告、补丁和两次启动的日志。
+
+~~~text
+GitHub PR → 验签和去重 → 按仓库创建任务
+  → 固定 Git 提交 → 扫描与补丁校验
+  → 人工审批 → 草稿 PR → 下游 CI
+~~~
+
+### 接入 GitHub
+
+1. 将服务端和下游完整克隆到服务机器，参考 [仓库配置](examples/migration/registry.example.json) 填写仓库、分支、契约路径和扫描范围。开启 `fetch` 后，服务从登记的 GitHub 仓库获取提交。私有仓库需要配置 Git 的非交互式读取凭据。
+2. 设置不同的 `DOCREVIEW_WEBHOOK_SECRET` 和 `DOCREVIEW_REVIEW_TOKEN`。发布草稿需设置 `DOCREVIEW_GITHUB_TOKEN`，令牌需能读取上游 PR，并在登记的下游写入 Contents 和 Pull requests。将 `POST /webhooks/github` 通过 HTTPS 提供给 GitHub，选择 JSON 和 Pull requests 事件，使用同一个 Webhook 密钥。[GitHub Webhook 验签](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) · [创建草稿 PR 的接口与权限](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+3. 运行 `go run ./cmd/docreview serve -config path/to/registry.json -state out/migrations`。默认监听 `127.0.0.1:8080`。文档审查默认沿 Markdown 链接追踪，可通过 `-mode model` 和下文的模型参数处理歧义。
+
+| HTTP 接口 | 用途 |
+| --- | --- |
+| `GET /migrations` | 列出迁移 ID |
+| `GET /migrations/{id}` | 查询各任务状态、固定提交、审计和产物链接 |
+| `GET /migrations/{id}/jobs/{job}/report` | 查看字段变更、文件位置、证据与模型追踪 |
+| `GET /migrations/{id}/jobs/{job}/patch` | 下载可审阅补丁 |
+| `POST /migrations/{id}/jobs/{job}/approve` | 提交包含 `revision` 和 `patch_sha256` 的 JSON，批准看到的补丁 |
+| `POST /migrations/{id}/jobs/{job}/retry` | 重试单个失败任务。下游分支更新后重新分析并审批 |
+
+以上接口均使用 `Authorization: Bearer <DOCREVIEW_REVIEW_TOKEN>`。本地任务审批后记录为 `approved`。设置了 GitHub 下游的任务，审批后会创建草稿并记录链接。发布时检查上游 PR 和下游目标分支，找回由该次审批产生的已有草稿。人工审核任务可能带有部分补丁，供维护者下载参考。
+
+迁移记录按上游仓库、PR 编号和两端提交去重。单实例用原子替换写入本地 JSON，重启时恢复中断任务。补丁在临时 Git 索引上校验，服务进程只处理源码和 Git 对象。业务测试由下游 CI 执行，Windows 本地演示会在已知的示例仓库里运行 Go 测试。
 
 ## 跨仓库迁移演示
 

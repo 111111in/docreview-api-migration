@@ -1,0 +1,271 @@
+package migration
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Status string
+
+const (
+	Queued        Status = "queued"
+	Analyzing     Status = "analyzing"
+	Failed        Status = "analysis_failed"
+	Clean         Status = "clean"
+	Manual        Status = "manual_review"
+	Ready         Status = "awaiting_approval"
+	Approved      Status = "approved"
+	PublishQueued Status = "publish_queued"
+	Publishing    Status = "publishing"
+	PublishFailed Status = "publish_failed"
+	Published     Status = "draft_opened"
+	Stale         Status = "stale"
+	Superseded    Status = "superseded"
+)
+
+type Pull struct {
+	Repository string `json:"repository"`
+	Number     int    `json:"number"`
+	Base       string `json:"base"`
+	Head       string `json:"head"`
+}
+
+func (p Pull) id() string {
+	data := fmt.Sprintf("%s/%d/%s/%s", strings.ToLower(p.Repository), p.Number, p.Base, p.Head)
+	sum := sha256.Sum256([]byte(data))
+	return hex.EncodeToString(sum[:])
+}
+
+type Audit struct {
+	Status Status    `json:"status"`
+	At     time.Time `json:"at"`
+	Note   string    `json:"note,omitempty"`
+}
+
+type Job struct {
+	Name            string          `json:"name"`
+	Status          Status          `json:"status"`
+	Revision        string          `json:"revision,omitempty"`
+	Attempts        int             `json:"analysis_attempts"`
+	PublishAttempts int             `json:"publish_attempts"`
+	Error           string          `json:"error,omitempty"`
+	Patch           string          `json:"patch,omitempty"`
+	PatchSHA        string          `json:"patch_sha256,omitempty"`
+	Tree            string          `json:"patched_tree,omitempty"`
+	Report          json.RawMessage `json:"report,omitempty"`
+	DraftURL        string          `json:"draft_url,omitempty"`
+	Audit           []Audit         `json:"audit"`
+	Target          *Consumer       `json:"target,omitempty"`
+}
+
+type Migration struct {
+	ID       string    `json:"id"`
+	Pull     Pull      `json:"pull_request"`
+	Provider Provider  `json:"provider"`
+	Created  time.Time `json:"created_at"`
+	Jobs     []Job     `json:"jobs"`
+}
+
+func (j *Job) transition(status Status, note string) {
+	j.Status = status
+	j.Audit = append(j.Audit, Audit{Status: status, At: time.Now().UTC(), Note: note})
+}
+
+var (
+	errNotFound = errors.New("migration or job not found")
+	errConflict = errors.New("action does not match current job state")
+)
+
+// Each migration is saved as one atomic replacement, including its audit and artifacts.
+// An OS lock gives the directory a single writer and is released on process exit.
+type Store struct {
+	mu    sync.Mutex
+	dir   string
+	lock  *os.File
+	ids   []string
+	queue []jobKey
+}
+
+type jobKey struct{ id, name string }
+
+func OpenStore(dir string) (*Store, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	lock, err := lockDirectory(filepath.Join(dir, ".lock"))
+	if err != nil {
+		return nil, fmt.Errorf("open migration state lock: %w", err)
+	}
+	store := &Store{dir: dir, lock: lock}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if ok && idPattern.MatchString(id) && entry.Type().IsRegular() {
+			m, err := store.read(id)
+			if err != nil {
+				lock.Close()
+				return nil, err
+			}
+			store.ids = append(store.ids, id)
+			for _, job := range m.Jobs {
+				switch job.Status {
+				case Queued, Analyzing, PublishQueued, Publishing:
+					store.queue = append(store.queue, jobKey{id, job.Name})
+				}
+			}
+		}
+	}
+	return store, nil
+}
+
+func (s *Store) Close() error { return s.lock.Close() }
+
+func (s *Store) read(id string) (*Migration, error) {
+	if !idPattern.MatchString(id) {
+		return nil, errNotFound
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, id+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var m Migration
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("read migration %s: %w", id, err)
+	}
+	return &m, nil
+}
+
+func (s *Store) save(m *Migration) error {
+	temp, err := os.CreateTemp(s.dir, ".migration-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	writeErr := json.NewEncoder(temp).Encode(m)
+	if writeErr == nil {
+		writeErr = temp.Sync()
+	}
+	if err := errors.Join(writeErr, temp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), filepath.Join(s.dir, m.ID+".json"))
+}
+
+func (s *Store) enqueue(p Pull, c Config) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := p.id()
+	if _, err := s.read(id); !errors.Is(err, errNotFound) {
+		return id, false, err
+	}
+	m := Migration{ID: id, Pull: p, Provider: c.Provider, Created: time.Now().UTC()}
+	if len(c.Provider.Docs) > 0 {
+		m.Jobs = append(m.Jobs, Job{Name: "provider-docs"})
+	}
+	for _, target := range c.Consumers {
+		m.Jobs = append(m.Jobs, Job{Name: target.Name, Target: &target})
+	}
+	for i := range m.Jobs {
+		m.Jobs[i].transition(Queued, "")
+	}
+	if err := s.save(&m); err != nil {
+		return "", false, err
+	}
+	s.ids = append(s.ids, id)
+	for _, job := range m.Jobs {
+		s.queue = append(s.queue, jobKey{id, job.Name})
+	}
+	return id, true, nil
+}
+
+func (s *Store) get(id string) (*Migration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.read(id)
+}
+
+func (s *Store) list() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string{}, s.ids...)
+}
+
+func (s *Store) edit(id, name string, fn func(*Job) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.read(id)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(m.Jobs, func(j Job) bool { return j.Name == name })
+	if i < 0 {
+		return errNotFound
+	}
+	job := &m.Jobs[i]
+	before := job.Status
+	if err := fn(job); err != nil {
+		return err
+	}
+	if err := s.save(m); err != nil {
+		return err
+	}
+	if before != job.Status && (job.Status == Queued || job.Status == PublishQueued) {
+		s.queue = append(s.queue, jobKey{id, name})
+	}
+	return nil
+}
+
+func (s *Store) claim() (*Migration, *Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return nil, nil, nil
+	}
+	key := s.queue[0]
+	m, err := s.read(key.id)
+	if err != nil {
+		return nil, nil, err
+	}
+	i := slices.IndexFunc(m.Jobs, func(j Job) bool { return j.Name == key.name })
+	if i < 0 {
+		return nil, nil, errNotFound
+	}
+	job := &m.Jobs[i]
+	switch job.Status {
+	case Queued, Analyzing:
+		job.Attempts++
+		job.transition(Analyzing, "")
+	case PublishQueued, Publishing:
+		job.PublishAttempts++
+		job.transition(Publishing, "")
+	default:
+		return nil, nil, fmt.Errorf("queued job %s has unexpected status %q", job.Name, job.Status)
+	}
+	job.Error = ""
+	if err := s.save(m); err != nil {
+		return nil, nil, err
+	}
+	s.queue[0] = jobKey{}
+	s.queue = s.queue[1:]
+	return m, job, nil
+}

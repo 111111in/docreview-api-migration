@@ -34,6 +34,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./examples/impact/demo.ps1
+      - name: Exercise the migration service over HTTP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./examples/migration/demo.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: docreview-demo-${{ runner.os }}
@@ -44,6 +48,10 @@ jobs:
             out/impact-demo/*/planned/
             out/impact-demo/*/verified/
             out/impact-demo/*/*.log
+            out/migration-demo/*/migration-result.json
+            out/migration-demo/*/*-report.json
+            out/migration-demo/*/*.patch
+            out/migration-demo/*/service-*.log
           if-no-files-found: error
   exercise-action:
     runs-on: ubuntu-latest

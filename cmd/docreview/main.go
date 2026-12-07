@@ -20,7 +20,8 @@ import (
 
 const usage = "用法: docreview analyze (-base REF [-head REF] | -base-dir DIR -head-dir DIR) [选项]\n" +
 	"      docreview replay [-cases FILE] [-mode all|rules,context,links,model] [选项]\n" +
-	"      docreview impact [-config FILE] [-repo DIR -base REF -head REF] [-out DIR]"
+	"      docreview impact [-config FILE] [-repo DIR -base REF -head REF] [-out DIR]\n" +
+	"      docreview serve -config FILE [-state DIR] [-listen ADDRESS] [-mode links|model]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -49,6 +50,8 @@ func run(ctx context.Context, args []string) int {
 		if err == nil && findings {
 			return 1
 		}
+	case "serve":
+		err = serveMigrations(ctx, args[1:])
 	default:
 		err = fmt.Errorf("未知命令 %q\n%s", args[0], usage)
 	}

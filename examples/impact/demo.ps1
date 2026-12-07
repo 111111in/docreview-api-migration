@@ -1,4 +1,4 @@
-param([string]$OutputRoot = '')
+param([string]$OutputRoot = '', [switch]$PrepareOnly)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -65,6 +65,7 @@ $config.provider = [ordered]@{ repo = 'provider/head'; base = 'main'; head = 'fe
 foreach ($c in $config.consumers) { $c | Add-Member -NotePropertyName 'ref' -NotePropertyValue 'main' }
 $configFile = Join-Path $trial 'impact.json'
 Write-Utf8 $configFile ($config | ConvertTo-Json -Depth 8)
+if ($PrepareOnly) { return $trial }
 
 $binary = Join-Path $trial 'docreview.exe'
 & go -C $root build -trimpath -o $binary ./cmd/docreview
