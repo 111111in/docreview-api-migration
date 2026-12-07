@@ -1,0 +1,94 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"docreview/internal/migration"
+	"docreview/internal/review"
+)
+
+func serveMigrations(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	configPath := flags.String("config", "", "JSON provider and consumer registry")
+	statePath := flags.String("state", "out/migrations", "Persistent migration state directory")
+	address := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
+	mode := flags.String("mode", review.Links, "Provider documentation mode: rules, context, links, or model")
+	llm := registerModel(flags)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" || flags.NArg() != 0 {
+		return fmt.Errorf("serve requires -config FILE and accepts no positional arguments")
+	}
+	secret, reviewer := os.Getenv("DOCREVIEW_WEBHOOK_SECRET"), os.Getenv("DOCREVIEW_REVIEW_TOKEN")
+	if secret == "" || reviewer == "" || secret == reviewer {
+		return fmt.Errorf("set different DOCREVIEW_WEBHOOK_SECRET and DOCREVIEW_REVIEW_TOKEN values")
+	}
+	config, err := migration.LoadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	options, err := llm.options(*mode)
+	if err != nil {
+		return err
+	}
+	if options.Mode == review.Model && options.ModelMax < 1 {
+		return fmt.Errorf("model mode requires a positive model request budget")
+	}
+	if err := configureGoSDK(ctx); err != nil {
+		return err
+	}
+	store, err := migration.OpenStore(*statePath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	listener, err := net.Listen("tcp", *address)
+	if err != nil {
+		return err
+	}
+	worker := migration.NewWorker(store, options, os.Getenv("DOCREVIEW_GITHUB_TOKEN"))
+	server := &http.Server{
+		Handler: migration.NewHandler(config, worker, secret, reviewer), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	httpDone, workerDone := make(chan error, 1), make(chan error, 1)
+	go func() { httpDone <- server.Serve(listener) }()
+	go func() { workerDone <- worker.Run(ctx) }()
+	slog.Info("migration service listening", "address", listener.Addr(), "state", *statePath)
+	var httpErr, workerErr error
+	var httpExited, workerExited bool
+	select {
+	case <-ctx.Done():
+	case httpErr = <-httpDone:
+		httpExited = true
+	case workerErr = <-workerDone:
+		workerExited = true
+	}
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if err := server.Shutdown(shutdown); err != nil {
+		server.Close()
+	}
+	if !httpExited {
+		httpErr = <-httpDone
+	}
+	if !workerExited {
+		workerErr = <-workerDone
+	}
+	if errors.Is(httpErr, http.ErrServerClosed) {
+		httpErr = nil
+	}
+	return errors.Join(httpErr, workerErr)
+}
