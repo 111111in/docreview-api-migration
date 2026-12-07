@@ -83,7 +83,7 @@ func (d *Directory) Markdown(roots []string) ([]string, error) {
 }
 
 func (d *Directory) Go(roots []string) ([]string, error) {
-	return d.files(roots, productionGo)
+	return d.files(roots, goSource)
 }
 
 func (d *Directory) files(roots []string, match func(string) bool) ([]string, error) {
@@ -194,7 +194,7 @@ func (g *Git) Markdown(roots []string) ([]string, error) {
 }
 
 func (g *Git) Go(roots []string) ([]string, error) {
-	return g.files(roots, productionGo)
+	return g.files(roots, goSource)
 }
 
 func (g *Git) files(roots []string, match func(string) bool) ([]string, error) {
@@ -223,8 +223,8 @@ func (g *Git) files(roots []string, match func(string) bool) ([]string, error) {
 	return result, nil
 }
 
-func productionGo(name string) bool {
-	if !valid(name) || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+func goSource(name string) bool {
+	if !valid(name) || !strings.HasSuffix(name, ".go") {
 		return false
 	}
 	for part := range strings.SplitSeq(name, "/") {

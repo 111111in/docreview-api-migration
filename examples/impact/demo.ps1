@@ -85,7 +85,7 @@ foreach ($name in $clients) {
     $suggestion = Join-Path $planned "consumer-$name.patch"
     Invoke-Git $clientRepo @('apply', '--check', $suggestion)
     Invoke-Git $clientRepo @('apply', $suggestion)
-    Invoke-Git $clientRepo @('add', '--', 'client.go')
+    Invoke-Git $clientRepo @('add', '--update')
     Invoke-Git $clientRepo @('commit', '-qm', 'Migrate event search serialization')
 }
 $docPatch = Join-Path $planned 'provider-docs.patch'

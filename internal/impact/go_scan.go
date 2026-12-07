@@ -7,6 +7,7 @@ import (
 	"go/build"
 	"go/constant"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"go/types"
 	"io"
@@ -34,6 +35,34 @@ type analysis struct {
 	uses     map[types.Object]int
 	marshal  map[types.Object]ast.Expr
 	unstable map[types.Object]bool
+	locals   map[types.Object]ast.Expr
+	structs  map[*types.TypeName]*ast.TypeSpec
+	coverage packageCoverage
+}
+
+type packageCoverage struct {
+	whole      bool
+	incomplete bool
+	otherNames map[string]bool
+}
+
+func (c *packageCoverage) addExcluded(text string) {
+	if c.otherNames == nil {
+		c.otherNames = make(map[string]bool)
+	}
+	fset := token.NewFileSet()
+	file := fset.AddFile("", -1, len(text))
+	var lexer scanner.Scanner
+	lexer.Init(file, []byte(text), nil, 0)
+	for {
+		_, tok, lit := lexer.Scan()
+		if tok == token.EOF {
+			return
+		}
+		if tok == token.IDENT {
+			c.otherNames[lit] = true
+		}
+	}
 }
 
 func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Importer, doc *contract.Document,
@@ -44,33 +73,55 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 	}
 	fset := token.NewFileSet()
 	groups := make(map[string][]inputFile)
+	coverage := make(map[string]*packageCoverage)
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		dir := path.Dir(name)
+		scope := coverage[dir]
+		if scope == nil {
+			scope = &packageCoverage{whole: slices.ContainsFunc(c.Roots, func(root string) bool {
+				return root == "." || dir == root || strings.HasPrefix(dir, root+"/")
+			})}
+			coverage[dir] = scope
+		}
+		isTest := strings.HasSuffix(name, "_test.go")
 		data, err := tree.Read(name)
 		if err != nil {
+			if isTest {
+				scope.incomplete = true
+				result.Warnings = append(result.Warnings, fmt.Sprintf("%s: unable to check type references: %v", name, err))
+				continue
+			}
 			return result, err
 		}
 		text := string(data)
+		if isTest {
+			scope.addExcluded(text)
+			continue
+		}
 		buildContext := build.Default
 		buildContext.CgoEnabled = false
 		buildContext.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(text)), nil }
 		applicable, err := buildContext.MatchFile(".", path.Base(name))
 		if err != nil {
+			scope.incomplete = true
 			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", name, err))
 			continue
 		}
 		if !applicable {
+			scope.addExcluded(text)
 			continue
 		}
 		file, err := parser.ParseFile(fset, name, text, parser.SkipObjectResolution)
 		if err != nil {
+			scope.incomplete = true
 			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: file could not be parsed: %v", name, err))
 			continue
 		}
 		result.Files++
-		key := path.Dir(name) + ":" + file.Name.Name
+		key := dir + ":" + file.Name.Name
 		groups[key] = append(groups[key], inputFile{name, text, file})
 	}
 	if result.Files == 0 {
@@ -82,12 +133,12 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 			return result, err
 		}
 		files := groups[key]
-		a, typeErr := analyzePackage(key, files, fset, standard, c)
+		a, typeErr := analyzePackage(key, files, fset, standard, c, *coverage[path.Dir(files[0].name)])
 		if typeErr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", key, typeErr))
 		}
+		fileEdits := make(map[string][]patch.Edit)
 		for _, file := range files {
-			var edits []patch.Edit
 			ast.Inspect(file.tree, func(node ast.Node) bool {
 				call, ok := node.(*ast.CallExpr)
 				if !ok || ctx.Err() != nil {
@@ -102,25 +153,29 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 					return true
 				}
 				literal := a.requestLiteral(body)
-				changes, replacements, reason := a.evaluate(literal, changes[op])
-				if len(changes) == 0 {
+				affected, replacements, evidence := a.evaluate(literal, changes[op])
+				if len(affected) == 0 {
 					return true
 				}
 				if typeErr != nil {
-					reason = "所在包类型检查不完整"
+					evidence = "所在包类型检查不完整"
 				}
 				finding := Finding{
 					File: file.name, Line: fset.Position(call.Pos()).Line, Operation: op,
-					Status: Manual, Evidence: origin + " · " + reason, Changes: changes,
+					Status: Manual, Evidence: origin + " · " + evidence, Changes: affected,
 				}
-				if typeErr == nil && len(replacements) > 0 && reason == "" {
+				if typeErr == nil && len(replacements) > 0 {
 					finding.Status = PatchReady
-					finding.Evidence = origin + " · 追踪到 json.Marshal 的独占请求体，迁移只改 JSON 键名"
-					edits = append(edits, replacements...)
+					for _, replacement := range replacements {
+						fileEdits[replacement.file] = append(fileEdits[replacement.file], replacement.Edit)
+					}
 				}
 				result.Findings = append(result.Findings, finding)
 				return true
 			})
+		}
+		for _, file := range files {
+			edits := fileEdits[file.name]
 			if len(edits) == 0 {
 				continue
 			}
@@ -146,7 +201,7 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 	return result, nil
 }
 
-func analyzePackage(name string, files []inputFile, fset *token.FileSet, standard types.Importer, c Consumer) (*analysis, error) {
+func analyzePackage(name string, files []inputFile, fset *token.FileSet, standard types.Importer, c Consumer, coverage packageCoverage) (*analysis, error) {
 	a := &analysis{
 		fset: fset, info: types.Info{
 			Types: make(map[ast.Expr]types.TypeAndValue), Uses: make(map[*ast.Ident]types.Object),
@@ -154,6 +209,7 @@ func analyzePackage(name string, files []inputFile, fset *token.FileSet, standar
 		},
 		origins: make(map[types.Object]bool), uses: make(map[types.Object]int),
 		marshal: make(map[types.Object]ast.Expr), unstable: make(map[types.Object]bool),
+		locals: make(map[types.Object]ast.Expr), structs: make(map[*types.TypeName]*ast.TypeSpec), coverage: coverage,
 	}
 	asts := make([]*ast.File, 0, len(files))
 	for _, file := range files {
@@ -167,6 +223,12 @@ func analyzePackage(name string, files []inputFile, fset *token.FileSet, standar
 	for _, tree := range asts {
 		ast.Inspect(tree, func(node ast.Node) bool {
 			switch n := node.(type) {
+			case *ast.TypeSpec:
+				if _, ok := ast.Unparen(n.Type).(*ast.StructType); ok && !n.Assign.IsValid() && n.TypeParams == nil {
+					if obj, ok := a.info.Defs[n.Name].(*types.TypeName); ok {
+						a.structs[obj] = n
+					}
+				}
 			case *ast.FuncType:
 				if n.Params != nil {
 					for _, field := range n.Params.List {
@@ -181,6 +243,13 @@ func analyzePackage(name string, files []inputFile, fset *token.FileSet, standar
 			case *ast.AssignStmt:
 				for _, lhs := range n.Lhs {
 					a.markUnstable(lhs)
+				}
+				if n.Tok == token.DEFINE && len(n.Rhs) == 1 && len(n.Lhs) == 1 {
+					if id, ok := n.Lhs[0].(*ast.Ident); ok {
+						if obj := a.info.Defs[id]; obj != nil {
+							a.locals[obj] = n.Rhs[0]
+						}
+					}
 				}
 				if n.Tok == token.DEFINE && len(n.Rhs) == 1 && len(n.Lhs) == 2 {
 					call, ok := ast.Unparen(n.Rhs[0]).(*ast.CallExpr)
@@ -308,6 +377,13 @@ func (a *analysis) requestLiteral(body ast.Expr) *ast.CompositeLit {
 		return nil
 	}
 	value = ast.Unparen(value)
+	if id, ok := value.(*ast.Ident); ok {
+		local := a.info.Uses[id]
+		if a.uses[local] != 1 || a.unstable[local] || a.locals[local] == nil {
+			return nil
+		}
+		value = ast.Unparen(a.locals[local])
+	}
 	if address, ok := value.(*ast.UnaryExpr); ok && address.Op == token.AND {
 		value = ast.Unparen(address.X)
 	}
