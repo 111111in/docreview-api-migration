@@ -17,6 +17,7 @@ import (
 
 type publisher interface {
 	draft(context.Context, *Migration, *Job) (string, error)
+	draftValidation(context.Context, *Job) (DraftValidation, error)
 }
 
 type Worker struct {

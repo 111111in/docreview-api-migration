@@ -152,6 +152,7 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 				if len(changes[op]) == 0 {
 					return true
 				}
+				result.ChangedRequests++
 				literal := a.requestLiteral(body)
 				affected, replacements, evidence := a.evaluate(literal, changes[op])
 				if len(affected) == 0 {

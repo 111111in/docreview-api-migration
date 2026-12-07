@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"reflect"
 	"slices"
@@ -39,13 +40,15 @@ type Operation struct {
 }
 
 type Field struct {
-	Type       string
-	Required   bool
-	Pointer    string
-	Definition string
-	Constraint []any
-	Sample     any
-	HasSample  bool
+	Type        string
+	Required    bool
+	Pointer     string
+	Definition  string
+	Constraint  []any
+	Sample      any
+	HasSample   bool
+	replacement string
+	shape       map[string]any
 }
 
 type Change struct {
@@ -208,7 +211,9 @@ func (d *Document) populateBody(op *Operation, rawBody any, pointer string) erro
 		field := Field{
 			Type: typeString(property["type"]), Required: slices.Contains(required, any(key)),
 			Pointer: fieldPointer, Definition: definition,
+			shape: property,
 		}
+		field.replacement, _ = rawProperty["x-docreview-replaced-by"].(string)
 		field.Constraint, _ = property["enum"].([]any)
 		field.Sample, field.HasSample = sample(property)
 		if !field.HasSample {
@@ -298,6 +303,18 @@ func Compare(base, head *Document) map[string][]Change {
 				continue
 			}
 			oldField := prior.Fields[name]
+			if replacement := oldField.replacement; replacement != "" {
+				newField, present := current.Fields[replacement]
+				previousAlias, coexisted := prior.Fields[replacement]
+				if present && coexisted && sameAliasShape(oldField, previousAlias, newField) {
+					operationChanges = append(operationChanges, Change{
+						Operation: key, Pointer: newField.Definition, Field: name, Kind: Renamed, Replacement: replacement,
+					})
+				} else {
+					add(name, PossibleRename, current.Definition, "", "")
+				}
+				continue
+			}
 			spelling := normalizedFieldName(name)
 			alternatives := currentSpellings[spelling]
 			if len(alternatives) == 0 {
@@ -335,6 +352,21 @@ func Compare(base, head *Document) map[string][]Change {
 		}
 	}
 	return changes
+}
+
+func sameAliasShape(old, before, after Field) bool {
+	shape := func(field Field) map[string]any {
+		clean := maps.Clone(field.shape)
+		for _, annotation := range []string{"title", "description", "deprecated", "example", "examples", "x-docreview-replaced-by"} {
+			delete(clean, annotation)
+		}
+		return clean
+	}
+	if old.Type == "" {
+		return false
+	}
+	prior := shape(old)
+	return reflect.DeepEqual(prior, shape(before)) && reflect.DeepEqual(prior, shape(after))
 }
 
 func fieldSpellings(fields map[string]Field) map[string][]string {

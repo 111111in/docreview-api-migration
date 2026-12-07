@@ -30,12 +30,30 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 | `GET /migrations/{id}` | 查询各任务状态、固定提交、审计和产物链接 |
 | `GET /migrations/{id}/jobs/{job}/report` | 查看字段变更、文件位置、证据与模型追踪 |
 | `GET /migrations/{id}/jobs/{job}/patch` | 下载可审阅补丁 |
+| `GET /migrations/{id}/jobs/{job}/checks` | 查看下游草稿当前提交的必需 CI 检查 |
 | `POST /migrations/{id}/jobs/{job}/approve` | 提交包含 `revision` 和 `patch_sha256` 的 JSON，批准看到的补丁 |
 | `POST /migrations/{id}/jobs/{job}/retry` | 重试单个失败任务。下游分支更新后重新分析并审批 |
 
 以上接口均使用 `Authorization: Bearer <DOCREVIEW_REVIEW_TOKEN>`。本地任务审批后记录为 `approved`。设置了 GitHub 下游的任务，审批后会创建草稿并记录链接。发布时检查上游 PR 和下游目标分支，找回由该次审批产生的已有草稿。人工审核任务可能带有部分补丁，供维护者下载参考。
 
 迁移记录按上游仓库、PR 编号和两端提交去重。单实例用原子替换写入本地 JSON，重启时恢复中断任务。补丁在临时 Git 索引上校验，服务进程只处理源码和 Git 对象。业务测试由下游 CI 执行，Windows 本地演示会在已知的示例仓库里运行 Go 测试。
+
+### 旧字段退役门禁
+
+分阶段迁移时，先发布同时接受旧键和新键的 API，再为旧键加上显式替代字段标注。示例中的 `event_types` 标注了 `x-docreview-replaced-by: eventTypes`。删除旧键的 PR 可以触发迁移补丁，同时等待所有已登记的下游迁完。自动改名要求两键在兼容版本里共存，且声明的字段结构在退役前后相同。[兼容契约示例](examples/migration/openapi-compatible.yaml)
+
+在每个下游配置 `github`、`branch` 和 `required_checks`。检查使用 GitHub 上的任务名和 App slug。例如 `{"name":"consumer-contract","app":"github-actions"}`。下游测试应验证迁移前后的业务行为，并在草稿 PR 和目标分支上都运行。草稿的 `/checks` 会读取其当前提交，退役门禁使用下游目标分支的当前提交。
+
+~~~powershell
+go build -o dist/docreview.exe ./cmd/docreview
+.\dist\docreview.exe gate -config path/to/registry.json -base $baseSha -head $headSha -out out/retirement.json
+~~~
+
+`gate` 检查 OpenAPI 现有 JSON 请求对象的顶层字段退役。它要求每个登记下游的目标分支有可识别的相关 Go 调用，且扫描无旧键命中或待人工核实的请求，所有已登记的 CI 检查也在同一提交上通过。缺少证据、CI 失败或分支在扫描期间变化时，报告会给出阻塞原因。退出码 `0` 表示通过或当前契约没有退役项，`1` 表示卡在下游，`2` 表示输入或运行错误。
+
+接入上游公开演示仓库时，可复制 [工作流样例](examples/migration/retirement-workflow.yml)，填入已发布的 DocReview 提交，将可信配置放到上游的 `.docreview/retirement.json`。样例将每个公开下游克隆到 `../../consumers/<name>`（相对配置），可从 [注册配置](examples/migration/registry.example.json) 调整路径。把 `DocReview retirement` 加为上游分支的必需检查。下游迁移合入并通过目标分支 CI 后，重新运行上游 PR 的检查。私有仓库可用已有 Git 镜像与能读取目标仓库 Checks 的 `DOCREVIEW_GITHUB_TOKEN` 在可信运行环境里调用 CLI。[GitHub 必需检查](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
+
+可离线运行 `go test -v -run 'TestRetirementGate|TestDraftChecks' ./internal/migration`，检查兼容阶段放行、旧请求阻塞、旧提交的绿灯失效、两仓库完成后放行，以及检查期间下游分支发生变化的情况。
 
 ## 跨仓库迁移演示
 

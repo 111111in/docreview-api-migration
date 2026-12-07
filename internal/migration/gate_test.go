@@ -1,0 +1,218 @@
+package migration
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"docreview/internal/impact"
+)
+
+func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
+	ctx := t.Context()
+	config, original := fixtures(t, t.TempDir())
+	config.Consumers = config.Consumers[:2]
+	for i := range config.Consumers {
+		target := &config.Consumers[i]
+		target.GitHub, target.Branch = "example/"+target.Name, "main"
+		target.Checks = []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}
+	}
+	provider := config.Provider.Repo
+	strict := readFixtureFile(t, filepath.Join(provider, "openapi.yaml"))
+	compatible := readFixtureFile(t, filepath.Join("..", "..", "examples", "migration", "openapi-compatible.yaml"))
+	runGit(t, provider, "", "checkout", "--detach", original.Base)
+	writeFixtureFile(t, filepath.Join(provider, "openapi.yaml"), compatible)
+	runGit(t, provider, "", "commit", "-qam", "Accept both request fields")
+	compat := runGit(t, provider, "", "rev-parse", "HEAD")
+	writeFixtureFile(t, filepath.Join(provider, "openapi.yaml"), strict)
+	runGit(t, provider, "", "commit", "-qam", "Retire compatibility fields")
+	head := runGit(t, provider, "", "rev-parse", "HEAD")
+
+	branches, tested := map[string]string{}, map[string]string{}
+	branchCalls := map[string]int{}
+	var drift string
+	for _, c := range config.Consumers {
+		branches[c.Name] = runGit(t, c.Repo, "", "rev-parse", "HEAD")
+		tested[c.Name] = branches[c.Name]
+	}
+	var calls int
+	g := newGitHub("test-token")
+	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Fatal("missing GitHub authorization")
+		}
+		parts := strings.Split(r.URL.Path, "/")
+		name := parts[3]
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/git/ref/heads/main"):
+			branchCalls[name]++
+			revision := branches[name]
+			if name == drift && branchCalls[name]%2 == 0 {
+				revision = strings.Repeat("f", 40)
+			}
+			return jsonResponse(t, map[string]githubRef{"object": {SHA: revision}}), nil
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			revision := parts[5]
+			if revision != branches[name] || r.URL.Query().Get("check_name") != "consumer-contract" {
+				t.Fatalf("unexpected check request %s", r.URL)
+			}
+			return checkResponse(t, revision, tested[name]), nil
+		default:
+			t.Fatalf("unexpected GitHub request %s", r.URL)
+			return nil, nil
+		}
+	})
+
+	compatibleReport, err := checkRetirement(ctx, config, original.Base, compat, g)
+	if err != nil || !compatibleReport.Ready || len(compatibleReport.Retirements) != 0 || calls != 0 {
+		t.Fatalf("compatible addition must pass without querying consumers: %+v %v", compatibleReport, err)
+	}
+	scan, err := impact.Prepare(ctx, impact.Provider{
+		Repo: provider, Base: compat, Head: head, Spec: "openapi.yaml",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrate := func(target Consumer, resolveManual bool) {
+		t.Helper()
+		target.Ref = branches[target.Name]
+		report, err := scan.Scan(ctx, target.Consumer)
+		if err != nil || !strings.Contains(report.Patch, "eventTypes") {
+			t.Fatalf("explicit aliases must produce a patch: %+v %v", report, err)
+		}
+		runGit(t, target.Repo, report.Patch, "apply", "-")
+		if resolveManual {
+			// This fixture's unused raw request helper accepts arbitrary keys.
+			client := filepath.Join(target.Repo, "client.go")
+			body, _, ok := strings.Cut(readFixtureFile(t, client), "\nfunc RawSearchRequest(")
+			if !ok {
+				t.Fatal("missing ambiguous request fixture")
+			}
+			writeFixtureFile(t, client, body)
+		}
+		runGit(t, target.Repo, "", "commit", "-qam", "Migrate request body")
+		branches[target.Name] = runGit(t, target.Repo, "", "rev-parse", "HEAD")
+	}
+	eventCLI, weekly := config.Consumers[0], config.Consumers[1]
+	migrate(eventCLI, false)
+	tested[eventCLI.Name] = branches[eventCLI.Name]
+
+	red := runGate(t, config, compat, head, g)
+	if red.Ready || len(red.Retirements) != 2 || len(red.Consumers[0].Blockers) != 0 ||
+		!slices.Contains(red.Consumers[1].Blockers, "legacy_or_ambiguous_requests") {
+		t.Fatalf("expected only weekly-report to block retirement: %+v", red)
+	}
+	migrate(weekly, true)
+	pending := runGate(t, config, compat, head, g)
+	if pending.Ready || !slices.Contains(pending.Consumers[1].Blockers, "required_checks_not_passed") ||
+		pending.Consumers[1].Checks[0].Status != "missing" {
+		t.Fatalf("old green CI must not count at the new head: %+v", pending)
+	}
+	tested[weekly.Name] = branches[weekly.Name]
+	green := runGate(t, config, compat, head, g)
+	if !green.Ready {
+		t.Fatalf("both migrated clients with matching green CI should pass: %+v", green)
+	}
+	testClient(t, eventCLI.Repo, true)
+	testClient(t, weekly.Repo, true)
+	drift = weekly.Name
+	branchCalls[weekly.Name] = 0
+	moved := runGate(t, config, compat, head, g)
+	if moved.Ready || !slices.Contains(moved.Consumers[1].Blockers, "branch_changed_during_check") {
+		t.Fatalf("a moving downstream branch must block retirement: %+v", moved)
+	}
+}
+
+func TestDraftChecksFollowCurrentHead(t *testing.T) {
+	old, newHead := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	head, tested := old, old
+	var moveDuringLookup bool
+	job := &Job{Target: &Consumer{GitHub: "demo/client", Branch: "main",
+		Checks: []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}},
+		DraftURL: "https://github.com/demo/client/pull/17"}
+	g := newGitHub("test")
+	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/pulls/17") {
+			return jsonResponse(t, githubPull{State: "open", Draft: true, Head: githubRef{SHA: head}, Base: githubRef{Ref: "main"}}), nil
+		}
+		if r.URL.Path == "/repos/demo/client/commits/"+head+"/check-runs" {
+			response := checkResponse(t, head, tested)
+			if moveDuringLookup {
+				head = old
+			}
+			return response, nil
+		}
+		return nil, fmt.Errorf("unexpected route %s", r.URL)
+	})
+	check := func(revision string, wantPassed bool) {
+		t.Helper()
+		evidence, err := g.draftValidation(t.Context(), job)
+		if err != nil || evidence.Revision != revision || evidence.Passed != wantPassed {
+			t.Fatalf("draft status: %+v %v", evidence, err)
+		}
+	}
+	check(old, true)
+	head = newHead
+	check(newHead, false)
+	tested = newHead
+	check(newHead, true)
+	moveDuringLookup = true
+	if _, err := g.draftValidation(t.Context(), job); !errors.Is(err, errConflict) {
+		t.Fatalf("draft movement should return conflict: %v", err)
+	}
+}
+
+func checkResponse(t *testing.T, revision, passing string) *http.Response {
+	t.Helper()
+	run := func(id int, sha, app string) map[string]any {
+		return map[string]any{"id": id, "name": "consumer-contract", "head_sha": sha,
+			"status": "completed", "conclusion": "success", "app": map[string]string{"slug": app}}
+	}
+	return jsonResponse(t, map[string]any{"total_count": 2, "check_runs": []any{
+		run(1, passing, "github-actions"),
+		run(2, revision, "unregistered-app"),
+	}})
+}
+
+func jsonResponse(t *testing.T, value any) *http.Response {
+	t.Helper()
+	body, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}
+}
+
+func runGate(t *testing.T, config Config, base, head string, g *github) *GateReport {
+	t.Helper()
+	report, err := checkRetirement(context.Background(), config, base, head, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+func readFixtureFile(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func writeFixtureFile(t *testing.T, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}

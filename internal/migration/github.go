@@ -61,7 +61,9 @@ func (g *github) call(ctx context.Context, method, route string, in, out any) er
 		return err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Authorization", "Bearer "+g.token)
+	if g.token != "" {
+		req.Header.Set("Authorization", "Bearer "+g.token)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := g.client.Do(req)
 	if err != nil {
@@ -80,11 +82,13 @@ type githubRef struct {
 }
 
 type githubPull struct {
-	State string    `json:"state"`
-	Head  githubRef `json:"head"`
-	Base  githubRef `json:"base"`
-	URL   string    `json:"html_url"`
-	Body  string    `json:"body"`
+	State  string    `json:"state"`
+	Draft  bool      `json:"draft"`
+	Merged bool      `json:"merged"`
+	Head   githubRef `json:"head"`
+	Base   githubRef `json:"base"`
+	URL    string    `json:"html_url"`
+	Body   string    `json:"body"`
 }
 
 func (g *github) checkCurrent(ctx context.Context, m *Migration, job *Job, repo string) error {
@@ -96,18 +100,29 @@ func (g *github) checkCurrent(ctx context.Context, m *Migration, job *Job, repo 
 	if upstream.State != "open" || upstream.Head.SHA != m.Pull.Head || upstream.Base.SHA != m.Pull.Base {
 		return errSuperseded
 	}
-	parts := strings.Split(job.Target.Branch, "/")
+	revision, err := g.branchRevision(ctx, repo, job.Target.Branch)
+	if err != nil {
+		return err
+	}
+	if revision != job.Revision {
+		return errStale
+	}
+	return nil
+}
+
+func (g *github) branchRevision(ctx context.Context, repo, branch string) (string, error) {
+	parts := strings.Split(branch, "/")
 	for i := range parts {
 		parts[i] = url.PathEscape(parts[i])
 	}
 	var ref struct{ Object githubRef }
 	if err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+strings.Join(parts, "/"), nil, &ref); err != nil {
-		return err
+		return "", err
 	}
-	if ref.Object.SHA != job.Revision {
-		return errStale
+	if !shaPattern.MatchString(ref.Object.SHA) {
+		return "", fmt.Errorf("GitHub returned an invalid branch revision")
 	}
-	return nil
+	return ref.Object.SHA, nil
 }
 
 func (g *github) findDraft(ctx context.Context, repo, owner, branch, base, marker string) (string, error) {

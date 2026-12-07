@@ -21,7 +21,8 @@ import (
 const usage = "用法: docreview analyze (-base REF [-head REF] | -base-dir DIR -head-dir DIR) [选项]\n" +
 	"      docreview replay [-cases FILE] [-mode all|rules,context,links,model] [选项]\n" +
 	"      docreview impact [-config FILE] [-repo DIR -base REF -head REF] [-out DIR]\n" +
-	"      docreview serve -config FILE [-state DIR] [-listen ADDRESS] [-mode links|model]"
+	"      docreview serve -config FILE [-state DIR] [-listen ADDRESS] [-mode links|model]\n" +
+	"      docreview gate -config FILE -base SHA -head SHA [-repo DIR] [-out FILE]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -52,6 +53,12 @@ func run(ctx context.Context, args []string) int {
 		}
 	case "serve":
 		err = serveMigrations(ctx, args[1:])
+	case "gate":
+		var blocked bool
+		blocked, err = checkRetirement(ctx, args[1:])
+		if err == nil && blocked {
+			return 1
+		}
 	default:
 		err = fmt.Errorf("未知命令 %q\n%s", args[0], usage)
 	}

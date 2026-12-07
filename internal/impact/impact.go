@@ -56,13 +56,14 @@ type Report struct {
 }
 
 type ConsumerReport struct {
-	Name     string    `json:"name"`
-	Revision string    `json:"revision"`
-	Files    int       `json:"files_scanned"`
-	Requests int       `json:"matched_requests"`
-	Findings []Finding `json:"findings"`
-	Warnings []string  `json:"warnings,omitempty"`
-	Patch    string    `json:"-"`
+	Name            string    `json:"name"`
+	Revision        string    `json:"revision"`
+	Files           int       `json:"files_scanned"`
+	Requests        int       `json:"matched_requests"`
+	ChangedRequests int       `json:"requests_to_changed_operations,omitempty"`
+	Findings        []Finding `json:"findings"`
+	Warnings        []string  `json:"warnings,omitempty"`
+	Patch           string    `json:"-"`
 }
 
 type Finding struct {
@@ -125,7 +126,27 @@ func (c Config) validate() error {
 	if c.Provider.Spec == "" || len(c.Consumers) == 0 {
 		return fmt.Errorf("provider.spec and at least one consumer are required")
 	}
-	p := c.Provider
+	if err := c.Provider.validate(); err != nil {
+		return err
+	}
+	names := make(map[string]bool)
+	for _, consumer := range c.Consumers {
+		name := strings.ToLower(consumer.Name)
+		if names[name] {
+			return fmt.Errorf("duplicate consumer %q", consumer.Name)
+		}
+		if err := consumer.validate(); err != nil {
+			return err
+		}
+		names[name] = true
+	}
+	return nil
+}
+
+func (p Provider) validate() error {
+	if p.Spec == "" {
+		return fmt.Errorf("provider.spec is required")
+	}
 	if p.Repo != "" {
 		if p.Base == "" || p.Head == "" || p.BaseDir != "" || p.HeadDir != "" {
 			return fmt.Errorf("Git provider requires repo, base and head")
@@ -133,26 +154,25 @@ func (c Config) validate() error {
 	} else if p.BaseDir == "" || p.HeadDir == "" || p.Base != "" || p.Head != "" {
 		return fmt.Errorf("directory provider requires base_dir and head_dir")
 	}
-	names := make(map[string]bool)
-	for _, consumer := range c.Consumers {
-		name := strings.ToLower(consumer.Name)
-		if !safeName.MatchString(consumer.Name) || names[name] || consumer.Repo == "" || len(consumer.Roots) == 0 {
-			return fmt.Errorf("invalid or duplicate consumer %q; repo and roots are required", consumer.Name)
+	return nil
+}
+
+func (c Consumer) validate() error {
+	if !safeName.MatchString(c.Name) || c.Repo == "" || len(c.Roots) == 0 {
+		return fmt.Errorf("invalid consumer %q; repo and roots are required", c.Name)
+	}
+	if len(c.Hosts)+len(c.OriginParams) == 0 {
+		return fmt.Errorf("consumer %q needs hosts or origin_parameters", c.Name)
+	}
+	for _, host := range c.Hosts {
+		if host == "" || strings.ContainsAny(host, "/@?#\\ \t\r\n") {
+			return fmt.Errorf("consumer %q has invalid host %q", c.Name, host)
 		}
-		if len(consumer.Hosts)+len(consumer.OriginParams) == 0 {
-			return fmt.Errorf("consumer %q needs hosts or origin_parameters", consumer.Name)
+	}
+	for _, name := range c.OriginParams {
+		if !token.IsIdentifier(name) || name == "_" {
+			return fmt.Errorf("consumer %q has invalid origin parameter %q", c.Name, name)
 		}
-		for _, host := range consumer.Hosts {
-			if host == "" || strings.ContainsAny(host, "/@?#\\ \t\r\n") {
-				return fmt.Errorf("consumer %q has invalid host %q", consumer.Name, host)
-			}
-		}
-		for _, name := range consumer.OriginParams {
-			if !token.IsIdentifier(name) || name == "_" {
-				return fmt.Errorf("consumer %q has invalid origin parameter %q", consumer.Name, name)
-			}
-		}
-		names[name] = true
 	}
 	return nil
 }
@@ -213,13 +233,40 @@ func Run(ctx context.Context, c Config) (*Report, error) {
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
-	before, after, refs, close, err := openProvider(ctx, c.Provider)
+	scanner, err := Prepare(ctx, c.Provider, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, target := range c.Consumers {
+		consumer, err := scanner.Scan(ctx, target)
+		if err != nil {
+			return nil, fmt.Errorf("consumer %s: %w", target.Name, err)
+		}
+		scanner.Report.Consumers = append(scanner.Report.Consumers, consumer)
+	}
+	return &scanner.Report, nil
+}
+
+// Scanner reuses a provider comparison and standard library importer across consumers.
+// Scan is called sequentially because the importer caches packages.
+type Scanner struct {
+	Report   Report
+	next     *contract.Document
+	changes  map[string][]contract.Change
+	standard types.Importer
+}
+
+func Prepare(ctx context.Context, provider Provider, keep func(contract.Change) bool) (*Scanner, error) {
+	if err := provider.validate(); err != nil {
+		return nil, err
+	}
+	before, after, refs, close, err := openProvider(ctx, provider)
 	if err != nil {
 		return nil, fmt.Errorf("open provider: %w", err)
 	}
 	defer close()
 	load := func(s source.Snapshot) (*contract.Document, error) {
-		data, err := s.Read(c.Provider.Spec)
+		data, err := s.Read(provider.Spec)
 		if err != nil {
 			return nil, err
 		}
@@ -234,38 +281,41 @@ func Run(ctx context.Context, c Config) (*Report, error) {
 		return nil, fmt.Errorf("read head contract: %w", err)
 	}
 	changes := contract.Compare(old, next)
-	report := &Report{Spec: c.Provider.Spec, Base: refs[0], Head: refs[1], Changes: []contract.Change{}}
+	report := Report{Spec: provider.Spec, Base: refs[0], Head: refs[1], Changes: []contract.Change{}}
 	for _, key := range slices.Sorted(maps.Keys(changes)) {
+		if keep != nil {
+			changes[key] = slices.DeleteFunc(changes[key], func(change contract.Change) bool { return !keep(change) })
+			if len(changes[key]) == 0 {
+				delete(changes, key)
+				continue
+			}
+		}
 		report.Changes = append(report.Changes, changes[key]...)
 	}
-	if len(c.Provider.Docs) != 0 {
+	if len(provider.Docs) != 0 {
 		report.Documentation, err = review.Run(ctx, before, after, review.Options{
-			Spec: c.Provider.Spec, DocRoots: c.Provider.Docs, Mode: review.Links,
+			Spec: provider.Spec, DocRoots: provider.Docs, Mode: review.Links,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("review provider documentation: %w", err)
 		}
 	}
-	standard := importer.ForCompiler(token.NewFileSet(), "source", nil)
-	for _, target := range c.Consumers {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		consumer, err := scanConsumer(ctx, target, standard, next, changes)
-		if err != nil {
-			return nil, fmt.Errorf("consumer %s: %w", target.Name, err)
-		}
-		report.Consumers = append(report.Consumers, consumer)
-	}
-	return report, nil
+	return &Scanner{Report: report, next: next, changes: changes,
+		standard: importer.ForCompiler(token.NewFileSet(), "source", nil)}, nil
 }
 
-func scanConsumer(ctx context.Context, c Consumer, standard types.Importer, doc *contract.Document, changes map[string][]contract.Change) (ConsumerReport, error) {
+func (s *Scanner) Scan(ctx context.Context, c Consumer) (ConsumerReport, error) {
+	if err := ctx.Err(); err != nil {
+		return ConsumerReport{}, err
+	}
+	if err := c.validate(); err != nil {
+		return ConsumerReport{}, err
+	}
 	tree, ref, close, err := openConsumer(ctx, c)
 	defer close()
 	result := ConsumerReport{Name: c.Name, Revision: ref, Findings: []Finding{}}
-	if err != nil || len(changes) == 0 {
+	if err != nil || len(s.changes) == 0 {
 		return result, err
 	}
-	return scan(ctx, c, tree, standard, doc, changes, result)
+	return scan(ctx, c, tree, s.standard, s.next, s.changes, result)
 }
