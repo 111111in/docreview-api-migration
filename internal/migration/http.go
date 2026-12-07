@@ -136,7 +136,7 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 	jobs := make([]view, 0, len(m.Jobs))
 	for _, job := range m.Jobs {
 		v := view{Name: job.Name, Status: job.Status, Revision: job.Revision, PatchSHA: job.PatchSHA, PatchedTree: job.Tree,
-			Draft: job.DraftURL, Attempts: job.Attempts, PublishAttempts: job.PublishAttempts, Error: job.Error, Audit: job.Audit}
+			Draft: job.DraftURL, Attempts: job.Attempts, PublishAttempts: job.PublishAttempts, Error: statusReason(job.Status), Audit: job.Audit}
 		path := "/migrations/" + m.ID + "/jobs/" + job.Name
 		if len(job.Report) > 0 {
 			v.Report = path + "/report"
@@ -152,6 +152,21 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		Created time.Time `json:"created_at"`
 		Jobs    []view    `json:"jobs"`
 	}{m.ID, m.Pull, m.Created, jobs})
+}
+
+func statusReason(status Status) string {
+	switch status {
+	case Failed:
+		return "Analysis failed. See the migration service log for details."
+	case PublishFailed:
+		return "Draft publication failed. See the migration service log for details."
+	case Stale:
+		return errStale.Error()
+	case Superseded:
+		return errSuperseded.Error()
+	default:
+		return ""
+	}
 }
 
 func (h handler) job(r *http.Request) (*Job, error) {

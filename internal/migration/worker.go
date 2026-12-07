@@ -73,6 +73,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			j.Error = err.Error()
 			j.transition(failure, "")
+			slog.Warn("migration job failed", "migration", m.ID, "job", j.Name, "status", failure, "error", err)
 		}
 		if err := w.store.edit(m.ID, j.Name, func(stored *Job) error {
 			*stored = *j

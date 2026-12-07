@@ -105,8 +105,16 @@ func TestMigrationSurvivesRestartAndReviewsEvidence(t *testing.T) {
 		t.Fatalf("duplicate migrations: %s", list.Body)
 	}
 	status := send(t, handler, reviewRequest(http.MethodGet, id, ""), http.StatusOK)
-	if strings.Contains(status.Body.String(), workspace) {
-		t.Fatal("migration status contains internal checkout paths")
+	var response struct {
+		Jobs []struct {
+			Error string
+		}
+	}
+	if err := json.Unmarshal(status.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Jobs) != 4 || response.Jobs[3].Error != statusReason(Failed) || strings.Contains(response.Jobs[3].Error, workspace) {
+		t.Fatal("migration status exposed internal analysis diagnostics or omitted the failure summary")
 	}
 	jobURL := id + "/jobs/event-cli"
 	patch := send(t, handler, reviewRequest(http.MethodGet, jobURL+"/patch", ""), http.StatusOK)
