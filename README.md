@@ -18,7 +18,7 @@
 go run ./cmd/docreview impact -config examples/impact/impact.json -out out/impact-preview
 ~~~
 
-`impact` 从接口契约定位变更，再从已登记的 Go 仓库里找目标请求。它使用 Go 语法树与类型信息核对 HTTP 调用，从 `http.NewRequest` 或 `http.NewRequestWithContext` 追踪 `bytes.NewReader` 和 `encoding/json.Marshal`。已证明专用于该请求的内联字符串键 map 或匿名结构体，可以生成字段改名补丁。结构体的 `omitempty` 和其他标签会保留。请求体共享、动态生成或新旧键并存时，会标为人工确认。
+`impact` 从接口契约定位变更，再从已登记的 Go 仓库里找目标请求。它使用 Go 语法树与类型信息核对 HTTP 调用，从 `http.NewRequest` 或 `http.NewRequestWithContext` 追踪 `bytes.NewReader` 和 `encoding/json.Marshal`。支持字符串键 map、匿名结构体，以及可定位到声明的包内具名结构体。具名类型的补丁可落在声明所在的另一份 Go 文件，要求扫描覆盖整个包且该类型只有一处引用。工具也会检查测试文件和当前未参与构建的文件里是否出现这个类型名。共享类型、导出类型、带方法的类型、动态请求体和新旧键并存的情况交给人工确认。补丁保留 `omitempty` 和其他标签。
 
 真实项目可复制 [配置示例](examples/impact/impact.json)。服务端配置 `repo`、`base`、`head` 和 `spec`，各客户端配置 `repo`、`ref`、`roots` 与服务身份。路径相对配置文件。建议用 Git 提交固定下游版本。服务身份支持登记的绝对 URL 主机或作为服务根地址传入的函数参数，后者接一个静态路径。同名下游 URL 和自定义客户端封装仍需适配。CLI 只读取提交和写出审查产物，业务测试由对应仓库执行。
 

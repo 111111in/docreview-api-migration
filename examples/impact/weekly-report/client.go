@@ -13,10 +13,8 @@ type Result struct {
 }
 
 func Search(ctx context.Context, client *h.Client, svixURL string, events []string, include bool) (Result, error) {
-	payload, err := json.Marshal(struct {
-		Events  []string `json:"event_types,omitempty"`
-		Include bool     `json:"with_content" db:"with_content"`
-	}{Events: events, Include: include})
+	request := searchRequest{Events: events, Include: include}
+	payload, err := json.Marshal(request)
 	if err != nil {
 		return Result{}, err
 	}
