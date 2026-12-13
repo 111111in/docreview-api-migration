@@ -38,7 +38,7 @@ func providerSnapshots(ctx context.Context, m *Migration) (base, head *source.Gi
 		if baseErr != nil || headErr != nil {
 			remote := "https://github.com/" + m.Provider.GitHub + ".git"
 			ref := fmt.Sprintf("refs/pull/%d/head", m.Pull.Number)
-			if _, err := git(ctx, repo, "", "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, m.Pull.Base, ref); err != nil {
+			if _, err := git(ctx, repo, "", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", remote, m.Pull.Base, ref); err != nil {
 				return nil, nil, err
 			}
 		}

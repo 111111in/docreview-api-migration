@@ -18,6 +18,9 @@ type Config struct {
 	Consumers []Consumer `json:"consumers"`
 }
 
+// Registry maps canonical GitHub repository names to their migration policies.
+type Registry map[string]Config
+
 type Provider struct {
 	GitHub string   `json:"github"`
 	Repo   string   `json:"repo"`
@@ -53,37 +56,79 @@ func validSlug(slug string) bool {
 
 func LoadConfig(filename string) (Config, error) {
 	var config Config
-	file, err := os.Open(filename)
+	dir, err := readConfig(filename, &config)
 	if err != nil {
 		return config, err
+	}
+	err = config.loadPaths(dir)
+	return config, err
+}
+
+func LoadRegistry(filename string) (Registry, error) {
+	var document struct {
+		Provider  *Provider  `json:"provider"`
+		Consumers []Consumer `json:"consumers"`
+		Services  []Config   `json:"services"`
+	}
+	dir, err := readConfig(filename, &document)
+	if err != nil {
+		return nil, err
+	}
+	configs := document.Services
+	if configs == nil && document.Provider != nil {
+		configs = []Config{{Provider: *document.Provider, Consumers: document.Consumers}}
+	} else if configs != nil && (document.Provider != nil || document.Consumers != nil) {
+		return nil, fmt.Errorf("use either services or a single provider and consumers")
+	}
+	if len(configs) == 0 {
+		return nil, fmt.Errorf("at least one service is required")
+	}
+	registry := make(Registry, len(configs))
+	for _, config := range configs {
+		if err := config.loadPaths(dir); err != nil {
+			return nil, fmt.Errorf("service %q: %w", config.Provider.GitHub, err)
+		}
+		key := strings.ToLower(config.Provider.GitHub)
+		if _, exists := registry[key]; exists {
+			return nil, fmt.Errorf("duplicate upstream %q", config.Provider.GitHub)
+		}
+		registry[key] = config
+	}
+	return registry, nil
+}
+
+func readConfig(filename string, destination any) (string, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return "", err
 	}
 	defer file.Close()
 	const limit = 1 << 20
 	if info, err := file.Stat(); err != nil {
-		return config, err
+		return "", err
 	} else if info.Size() > limit {
-		return config, fmt.Errorf("migration config exceeds %d bytes", limit)
+		return "", fmt.Errorf("migration config exceeds %d bytes", limit)
 	}
 	decoder := json.NewDecoder(io.LimitReader(file, limit+1))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil {
-		return config, err
+	if err := decoder.Decode(destination); err != nil {
+		return "", err
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return config, fmt.Errorf("unexpected data after migration config")
+		return "", fmt.Errorf("unexpected data after migration config")
 	}
-	if err := config.validate(); err != nil {
-		return config, err
+	return filepath.Abs(filepath.Dir(filename))
+}
+
+func (c *Config) loadPaths(dir string) error {
+	if err := c.validate(); err != nil {
+		return err
 	}
-	dir, err := filepath.Abs(filepath.Dir(filename))
-	if err != nil {
-		return config, err
+	c.Provider.Repo = absolute(dir, c.Provider.Repo)
+	for i := range c.Consumers {
+		c.Consumers[i].Repo = absolute(dir, c.Consumers[i].Repo)
 	}
-	config.Provider.Repo = absolute(dir, config.Provider.Repo)
-	for i := range config.Consumers {
-		config.Consumers[i].Repo = absolute(dir, config.Consumers[i].Repo)
-	}
-	return config, nil
+	return nil
 }
 
 func absolute(root, path string) string {

@@ -26,12 +26,15 @@ type Worker struct {
 	publisher          publisher
 	github             *github
 	retirementInterval time.Duration
+	retirementWorkers  int
 	wake               chan struct{}
+	retirementWake     chan struct{}
 }
 
 func NewWorker(store *Store, options review.Options, githubToken string) *Worker {
 	g := newGitHub(githubToken)
-	w := &Worker{store: store, options: options, github: g, retirementInterval: time.Minute, wake: make(chan struct{}, 1)}
+	w := &Worker{store: store, options: options, github: g, retirementInterval: time.Minute, retirementWorkers: 2,
+		wake: make(chan struct{}, 1), retirementWake: make(chan struct{}, 1)}
 	if githubToken != "" {
 		w.publisher = g
 	}
@@ -45,44 +48,34 @@ func (w *Worker) notify() {
 	}
 }
 
+func (w *Worker) notifyRetirements() {
+	select {
+	case w.retirementWake <- struct{}{}:
+	default:
+	}
+}
+
 func (w *Worker) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 2)
+	go func() { done <- w.runJobs(ctx) }()
+	go func() { done <- w.runRetirements(ctx) }()
+	first := <-done
+	cancel()
+	return errors.Join(first, <-done)
+}
+
+func (w *Worker) runJobs(ctx context.Context) error {
 	for ctx.Err() == nil {
-		tracked, next, err := w.store.nextRetirement(time.Now())
-		if err != nil {
-			return err
-		}
-		if tracked != nil {
-			checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-			result := w.evaluateRetirement(checkCtx, tracked)
-			cancel()
-			if ctx.Err() != nil {
-				return nil
-			}
-			if err := w.store.finishRetirement(tracked, result, time.Now().UTC(), w.retirementInterval); err != nil {
-				return err
-			}
-		}
 		m, j, err := w.store.claim()
 		if err != nil {
 			return err
 		}
 		if j == nil {
-			if tracked != nil {
-				continue
-			}
-			var timer *time.Timer
-			var tick <-chan time.Time
-			if !next.IsZero() {
-				timer = time.NewTimer(time.Until(next))
-				tick = timer.C
-			}
 			select {
 			case <-ctx.Done():
 			case <-w.wake:
-			case <-tick:
-			}
-			if timer != nil {
-				timer.Stop()
 			}
 			continue
 		}

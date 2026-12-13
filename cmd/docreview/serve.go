@@ -22,6 +22,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	address := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	mode := flags.String("mode", review.Links, "Provider documentation mode: rules, context, links, or model")
 	retirementInterval := flags.Duration("retirement-interval", time.Minute, "Reevaluation interval for tracked API retirements")
+	retirementWorkers := flags.Int("retirement-workers", 2, "Maximum concurrent retirement evaluations")
 	llm := registerModel(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -33,7 +34,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	if secret == "" || reviewer == "" || secret == reviewer {
 		return fmt.Errorf("set different DOCREVIEW_WEBHOOK_SECRET and DOCREVIEW_REVIEW_TOKEN values")
 	}
-	config, err := migration.LoadConfig(*configPath)
+	registry, err := migration.LoadRegistry(*configPath)
 	if err != nil {
 		return err
 	}
@@ -56,12 +57,15 @@ func serveMigrations(ctx context.Context, args []string) error {
 	if err := worker.SetRetirementInterval(*retirementInterval); err != nil {
 		return err
 	}
+	if err := worker.SetRetirementWorkers(*retirementWorkers); err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", *address)
 	if err != nil {
 		return err
 	}
 	server := &http.Server{
-		Handler: migration.NewHandler(config, worker, secret, reviewer), ReadHeaderTimeout: 5 * time.Second,
+		Handler: migration.NewRegistryHandler(registry, worker, secret, reviewer), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
 	}
 	ctx, cancel := context.WithCancel(ctx)

@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,14 +25,15 @@ const (
 )
 
 type RetirementWatch struct {
-	State      RetirementState         `json:"state"`
-	Reason     string                  `json:"reason,omitempty"`
-	CheckedAt  time.Time               `json:"checked_at,omitzero"`
-	NextCheck  time.Time               `json:"next_check_at,omitzero"`
-	ReportAt   time.Time               `json:"report_checked_at,omitzero"`
-	Report     *GateReport             `json:"last_report,omitempty"`
-	History    []RetirementObservation `json:"history"`
-	Generation uint64                  `json:"generation"`
+	State        RetirementState         `json:"state"`
+	Reason       string                  `json:"reason,omitempty"`
+	CheckedAt    time.Time               `json:"checked_at,omitzero"`
+	NextCheck    time.Time               `json:"next_check_at,omitzero"`
+	ReportAt     time.Time               `json:"report_checked_at,omitzero"`
+	Report       *GateReport             `json:"last_report,omitempty"`
+	History      []RetirementObservation `json:"history"`
+	Generation   uint64                  `json:"generation"`
+	RecentEvents []string                `json:"recent_events,omitempty"`
 }
 
 type RetirementObservation struct {
@@ -89,11 +92,36 @@ func (m *Migration) retirementConfig() (Config, error) {
 }
 
 func (s *Store) indexRetirement(m *Migration) {
+	_, active := s.retirements[m.ID]
 	if m.Retirement == nil || m.Retirement.NextCheck.IsZero() {
 		delete(s.retirements, m.ID)
+		if active {
+			for _, j := range m.Jobs {
+				if j.Target == nil || j.Target.GitHub == "" {
+					continue
+				}
+				repo := strings.ToLower(j.Target.GitHub)
+				delete(s.retirementRepos[repo], m.ID)
+				if len(s.retirementRepos[repo]) == 0 {
+					delete(s.retirementRepos, repo)
+				}
+			}
+		}
 		return
 	}
 	s.retirements[m.ID] = m.Retirement.NextCheck
+	if !active {
+		for _, j := range m.Jobs {
+			if j.Target == nil || j.Target.GitHub == "" {
+				continue
+			}
+			repo := strings.ToLower(j.Target.GitHub)
+			if s.retirementRepos[repo] == nil {
+				s.retirementRepos[repo] = make(map[string]struct{})
+			}
+			s.retirementRepos[repo][m.ID] = struct{}{}
+		}
+	}
 }
 
 func (s *Store) scheduleRetirement(id string, enable bool, now time.Time) (*RetirementWatch, error) {
@@ -138,6 +166,9 @@ func (s *Store) nextRetirement(now time.Time) (*Migration, time.Time, error) {
 	var id string
 	var next time.Time
 	for key, due := range s.retirements {
+		if _, running := s.inFlight[key]; running {
+			continue
+		}
 		if next.IsZero() || due.Before(next) || due.Equal(next) && key < id {
 			id, next = key, due
 		}
@@ -146,6 +177,9 @@ func (s *Store) nextRetirement(now time.Time) (*Migration, time.Time, error) {
 		return nil, next, nil
 	}
 	m, err := s.read(id)
+	if err == nil {
+		s.inFlight[id] = m.Retirement.Generation
+	}
 	return m, next, err
 }
 
@@ -158,6 +192,9 @@ type retirementResult struct {
 func (s *Store) finishRetirement(m *Migration, result retirementResult, now time.Time, interval time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.releaseRetirement(m) {
+		return nil
+	}
 	current, err := s.read(m.ID)
 	if err != nil {
 		return err
@@ -180,6 +217,15 @@ func (s *Store) finishRetirement(m *Migration, result retirementResult, now time
 	}
 	w.observe(now, result.state, result.reason, result.report)
 	return s.save(current)
+}
+
+// releaseRetirement must be called with the store locked.
+func (s *Store) releaseRetirement(m *Migration) bool {
+	if generation, claimed := s.inFlight[m.ID]; !claimed || generation != m.Retirement.Generation {
+		return false
+	}
+	delete(s.inFlight, m.ID)
+	return true
 }
 
 func (w *Worker) evaluateRetirement(ctx context.Context, m *Migration) retirementResult {
@@ -231,5 +277,82 @@ func (w *Worker) SetRetirementInterval(interval time.Duration) error {
 		return fmt.Errorf("retirement interval must be between 5s and 24h")
 	}
 	w.retirementInterval = interval
+	return nil
+}
+
+func (w *Worker) SetRetirementWorkers(count int) error {
+	if count < 1 || count > 16 {
+		return fmt.Errorf("retirement workers must be between 1 and 16")
+	}
+	w.retirementWorkers = count
+	return nil
+}
+
+func (w *Worker) runRetirements(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var tasks sync.WaitGroup
+	type completion struct {
+		migration *Migration
+		result    retirementResult
+	}
+	completed := make(chan completion, w.retirementWorkers)
+	defer func() {
+		cancel()
+		tasks.Wait()
+		close(completed)
+		w.store.mu.Lock()
+		defer w.store.mu.Unlock()
+		for done := range completed {
+			w.store.releaseRetirement(done.migration)
+		}
+	}()
+	running := 0
+	for ctx.Err() == nil {
+		var next time.Time
+		if running < w.retirementWorkers {
+			m, due, err := w.store.nextRetirement(time.Now())
+			if err != nil {
+				return err
+			}
+			if m != nil {
+				running++
+				tasks.Go(func() {
+					child, stop := context.WithTimeout(ctx, 3*time.Minute)
+					defer stop()
+					completed <- completion{m, w.evaluateRetirement(child, m)}
+				})
+				continue
+			}
+			next = due
+		}
+		var timer *time.Timer
+		var tick <-chan time.Time
+		if !next.IsZero() {
+			timer = time.NewTimer(time.Until(next))
+			tick = timer.C
+		}
+		var done completion
+		select {
+		case <-ctx.Done():
+		case <-w.retirementWake:
+		case <-tick:
+		case done = <-completed:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if done.migration != nil {
+			running--
+			if ctx.Err() != nil {
+				w.store.mu.Lock()
+				w.store.releaseRetirement(done.migration)
+				w.store.mu.Unlock()
+				return nil
+			}
+			if err := w.store.finishRetirement(done.migration, done.result, time.Now().UTC(), w.retirementInterval); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }

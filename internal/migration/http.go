@@ -17,7 +17,11 @@ import (
 )
 
 func NewHandler(config Config, worker *Worker, secret, reviewerToken string) http.Handler {
-	h := handler{config: config, worker: worker, secret: []byte(secret), token: reviewerToken}
+	return NewRegistryHandler(Registry{strings.ToLower(config.Provider.GitHub): config}, worker, secret, reviewerToken)
+}
+
+func NewRegistryHandler(registry Registry, worker *Worker, secret, reviewerToken string) http.Handler {
+	h := handler{registry: registry, worker: worker, secret: []byte(secret), token: reviewerToken}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
@@ -35,10 +39,10 @@ func NewHandler(config Config, worker *Worker, secret, reviewerToken string) htt
 }
 
 type handler struct {
-	config Config
-	worker *Worker
-	secret []byte
-	token  string
+	registry Registry
+	worker   *Worker
+	secret   []byte
+	token    string
 }
 
 func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
@@ -61,7 +65,12 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
 		return
 	}
-	if r.Header.Get("X-GitHub-Event") != "pull_request" {
+	switch event := r.Header.Get("X-GitHub-Event"); event {
+	case "push", "check_run":
+		h.downstreamWebhook(w, event, body)
+		return
+	case "pull_request":
+	default:
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -77,18 +86,19 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid pull request payload", http.StatusBadRequest)
 		return
 	}
-	if !strings.EqualFold(event.Repository.FullName, h.config.Provider.GitHub) ||
+	config, registered := h.registry[strings.ToLower(event.Repository.FullName)]
+	if !registered ||
 		!slices.Contains([]string{"opened", "synchronize", "reopened", "edited"}, event.Action) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	p := Pull{Repository: h.config.Provider.GitHub, Number: event.Number,
+	p := Pull{Repository: config.Provider.GitHub, Number: event.Number,
 		Base: event.PullRequest.Base.SHA, Head: event.PullRequest.Head.SHA}
 	if p.Number <= 0 || !shaPattern.MatchString(p.Head) || !shaPattern.MatchString(p.Base) {
 		http.Error(w, "PR number and full base/head SHAs are required", http.StatusBadRequest)
 		return
 	}
-	id, created, err := h.worker.store.enqueue(p, h.config)
+	id, created, err := h.worker.store.enqueue(p, config)
 	if err != nil {
 		fail(w, err)
 		return
@@ -114,8 +124,8 @@ func (h handler) reviewer(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (h handler) list(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, http.StatusOK, h.worker.store.list())
+func (h handler) list(w http.ResponseWriter, r *http.Request) {
+	sendJSON(w, http.StatusOK, h.worker.store.list(r.URL.Query().Get("provider")))
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +202,7 @@ func (h handler) scheduleRetirement(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	h.worker.notify()
+	h.worker.notifyRetirements()
 	status := http.StatusOK
 	if enable {
 		status = http.StatusAccepted

@@ -89,12 +89,15 @@ var (
 // Each migration is saved as one atomic replacement, including its audit and artifacts.
 // An OS lock gives the directory a single writer and is released on process exit.
 type Store struct {
-	mu          sync.Mutex
-	dir         string
-	lock        *os.File
-	ids         []string
-	queue       []jobKey
-	retirements map[string]time.Time
+	mu              sync.Mutex
+	dir             string
+	lock            *os.File
+	ids             []string
+	providers       map[string]string
+	queue           []jobKey
+	retirements     map[string]time.Time
+	retirementRepos map[string]map[string]struct{}
+	inFlight        map[string]uint64
 }
 
 type jobKey struct{ id, name string }
@@ -111,7 +114,8 @@ func OpenStore(dir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open migration state lock: %w", err)
 	}
-	store := &Store{dir: dir, lock: lock, retirements: make(map[string]time.Time)}
+	store := &Store{dir: dir, lock: lock, retirements: make(map[string]time.Time),
+		providers: make(map[string]string), retirementRepos: make(map[string]map[string]struct{}), inFlight: make(map[string]uint64)}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		lock.Close()
@@ -126,6 +130,7 @@ func OpenStore(dir string) (*Store, error) {
 				return nil, err
 			}
 			store.ids = append(store.ids, id)
+			store.providers[id] = strings.ToLower(m.Pull.Repository)
 			store.indexRetirement(m)
 			for _, job := range m.Jobs {
 				switch job.Status {
@@ -199,6 +204,7 @@ func (s *Store) enqueue(p Pull, c Config) (string, bool, error) {
 		return "", false, err
 	}
 	s.ids = append(s.ids, id)
+	s.providers[id] = strings.ToLower(p.Repository)
 	for _, job := range m.Jobs {
 		s.queue = append(s.queue, jobKey{id, job.Name})
 	}
@@ -211,10 +217,17 @@ func (s *Store) get(id string) (*Migration, error) {
 	return s.read(id)
 }
 
-func (s *Store) list() []string {
+func (s *Store) list(provider string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]string{}, s.ids...)
+	key := strings.ToLower(provider)
+	ids := []string{}
+	for _, id := range s.ids {
+		if key == "" || s.providers[id] == key {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (s *Store) edit(id, name string, fn func(*Job) error) error {

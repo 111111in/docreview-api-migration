@@ -26,7 +26,7 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 
 | HTTP 接口 | 用途 |
 | --- | --- |
-| `GET /migrations` | 列出迁移 ID |
+| `GET /migrations` | 列出迁移 ID，可用 `?provider=owner/repo` 按上游筛选 |
 | `GET /migrations/{id}` | 查询各任务状态、固定提交、审计和产物链接 |
 | `GET /migrations/{id}/retirement` | 查看退役跟踪状态、最近证据和变化记录 |
 | `POST /migrations/{id}/retirement` | 开始跟踪、立即复查或恢复已暂停的跟踪 |
@@ -70,6 +70,18 @@ Invoke-RestMethod $watch -Headers $headers
 ~~~
 
 响应包含当前状态、上次检查时间、下次计划时间和最近的报告。变化记录会保存阻塞原因以及下游提交，最多保留 32 条。上游 PR 关闭或其提交改变时，旧快照的跟踪停止。遇到 GitHub 暂时不可用，当前状态会标为 `unavailable`，报告的生成时间可在 `report_checked_at` 查看。GitHub 上的必需检查由上面的门禁工作流提供。
+
+### 管理多个上游服务
+
+`serve` 支持在一份注册表里用 `services` 配置多个上游。每个上游独立登记契约、下游仓库、Go 扫描范围和必需检查。共享下游可以在不同服务中配置不同的扫描范围。单上游仍可用原有 `provider` 和 `consumers` 格式。[多上游配置示例](examples/migration/registry.multi.example.json)
+
+~~~powershell
+go run ./cmd/docreview serve -config registry.json -retirement-workers 2
+~~~
+
+上游的 Pull requests 与下游的 Pushes、Check runs 事件都发到 `POST /webhooks/github` 并使用同一个验签密钥。推送按登记的仓库和分支路由，CI 完成事件还会匹配任务名与 App。服务只加速已开启的退役跟踪，并合并待执行的复查。每条迁移持久化最近 64 个事件标识，重启后也能识别这些重复事件。复查时仍重新读取目标分支和对应提交的 CI。事件缺失时，定期复查继续运行。[GitHub Webhook 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+
+退役复查与生成补丁的队列独立运行，默认最多同时执行两条，可通过 `-retirement-workers` 调整。测试包含两个上游和三个下游，其中一个下游被共享。共享 CI 事件会触发两条相关复查，独享分支的推送只触发一条；一个上游响应慢时，另一个仍可以完成。可运行 `go test -v -run TestSharedDownstreamRoutesAcrossServices ./internal/migration` 离线验收。
 
 ## 跨仓库迁移演示
 

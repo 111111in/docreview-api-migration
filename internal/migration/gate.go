@@ -7,6 +7,7 @@ import (
 
 	"docreview/internal/contract"
 	"docreview/internal/impact"
+	"docreview/internal/source"
 )
 
 type GateReport struct {
@@ -103,12 +104,11 @@ func (g *github) gateConsumer(ctx context.Context, scanner *impact.Scanner, targ
 	}
 	result.Revision = revision
 	if target.Fetch {
-		fetched, err := consumerRevision(ctx, &target)
-		if err != nil {
-			return block("downstream_fetch_failed", err)
-		}
-		if fetched != revision {
-			return block("branch_changed_during_check", nil)
+		if _, err := source.OpenGit(ctx, target.Repo, revision); err != nil {
+			remote := "https://github.com/" + target.GitHub + ".git"
+			if _, err := git(ctx, target.Repo, "", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", remote, revision); err != nil {
+				return block("downstream_fetch_failed", err)
+			}
 		}
 	}
 	target.Ref = revision
