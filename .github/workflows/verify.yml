@@ -53,6 +53,34 @@ jobs:
             out/migration-demo/*/*.patch
             out/migration-demo/*/service-*.log
           if-no-files-found: error
+  verify-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: docreview
+          POSTGRES_USER: docreview
+          POSTGRES_PASSWORD: docreview-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U docreview -d docreview"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify shared claims, recovery, imports and cross-instance processing
+        env:
+          DOCREVIEW_TEST_POSTGRES_DSN: postgres://docreview:docreview-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/docreview?sslmode=disable
+        run: go test -count=1 -race -v -run '^TestPostgres' ./internal/migration
   exercise-action:
     runs-on: ubuntu-latest
     steps:

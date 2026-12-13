@@ -1,0 +1,64 @@
+{
+  "services": [
+    {
+      "provider": {
+        "github": "example/billing-api",
+        "repo": "../../repos/billing-api",
+        "spec": "openapi.yaml",
+        "fetch": true
+      },
+      "consumers": [
+        {
+          "name": "portal",
+          "repo": "../../repos/portal",
+          "github": "example/portal",
+          "branch": "main",
+          "roots": ["internal/billing"],
+          "hosts": ["billing.example.test"],
+          "required_checks": [{"name": "contract", "app": "github-actions"}],
+          "fetch": true
+        },
+        {
+          "name": "billing-cli",
+          "repo": "../../repos/billing-cli",
+          "github": "example/billing-cli",
+          "branch": "main",
+          "roots": ["."],
+          "hosts": ["billing.example.test"],
+          "required_checks": [{"name": "contract", "app": "github-actions"}],
+          "fetch": true
+        }
+      ]
+    },
+    {
+      "provider": {
+        "github": "example/catalog-api",
+        "repo": "../../repos/catalog-api",
+        "spec": "openapi.yaml",
+        "fetch": true
+      },
+      "consumers": [
+        {
+          "name": "portal",
+          "repo": "../../repos/portal",
+          "github": "example/portal",
+          "branch": "main",
+          "roots": ["internal/catalog"],
+          "hosts": ["catalog.example.test"],
+          "required_checks": [{"name": "contract", "app": "github-actions"}],
+          "fetch": true
+        },
+        {
+          "name": "catalog-cli",
+          "repo": "../../repos/catalog-cli",
+          "github": "example/catalog-cli",
+          "branch": "main",
+          "roots": ["."],
+          "hosts": ["catalog.example.test"],
+          "required_checks": [{"name": "contract", "app": "github-actions"}],
+          "fetch": true
+        }
+      ]
+    }
+  ]
+}

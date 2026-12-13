@@ -19,8 +19,11 @@ func serveMigrations(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	configPath := flags.String("config", "", "JSON provider and consumer registry")
 	statePath := flags.String("state", "out/migrations", "Persistent migration state directory")
+	storeKind := flags.String("store", "local", "Migration storage: local or postgres")
 	address := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	mode := flags.String("mode", review.Links, "Provider documentation mode: rules, context, links, or model")
+	retirementInterval := flags.Duration("retirement-interval", time.Minute, "Reevaluation interval for tracked API retirements")
+	retirementWorkers := flags.Int("retirement-workers", 2, "Maximum concurrent retirement evaluations")
 	llm := registerModel(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -32,7 +35,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	if secret == "" || reviewer == "" || secret == reviewer {
 		return fmt.Errorf("set different DOCREVIEW_WEBHOOK_SECRET and DOCREVIEW_REVIEW_TOKEN values")
 	}
-	config, err := migration.LoadConfig(*configPath)
+	registry, err := migration.LoadRegistry(*configPath)
 	if err != nil {
 		return err
 	}
@@ -46,18 +49,32 @@ func serveMigrations(ctx context.Context, args []string) error {
 	if err := configureGoSDK(ctx); err != nil {
 		return err
 	}
-	store, err := migration.OpenStore(*statePath)
+	var store migration.StateStore
+	switch *storeKind {
+	case "local":
+		store, err = migration.OpenStore(*statePath)
+	case "postgres":
+		store, err = openPostgres(ctx)
+	default:
+		return fmt.Errorf("unknown migration store %q", *storeKind)
+	}
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	worker := migration.NewWorker(store, options, os.Getenv("DOCREVIEW_GITHUB_TOKEN"))
+	if err := worker.SetRetirementInterval(*retirementInterval); err != nil {
+		return err
+	}
+	if err := worker.SetRetirementWorkers(*retirementWorkers); err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", *address)
 	if err != nil {
 		return err
 	}
-	worker := migration.NewWorker(store, options, os.Getenv("DOCREVIEW_GITHUB_TOKEN"))
 	server := &http.Server{
-		Handler: migration.NewHandler(config, worker, secret, reviewer), ReadHeaderTimeout: 5 * time.Second,
+		Handler: migration.NewRegistryHandler(registry, worker, secret, reviewer), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -65,7 +82,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	httpDone, workerDone := make(chan error, 1), make(chan error, 1)
 	go func() { httpDone <- server.Serve(listener) }()
 	go func() { workerDone <- worker.Run(ctx) }()
-	slog.Info("migration service listening", "address", listener.Addr(), "state", *statePath)
+	slog.Info("migration service listening", "address", listener.Addr(), "store", *storeKind)
 	var httpErr, workerErr error
 	var httpExited, workerExited bool
 	select {

@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -16,24 +17,32 @@ import (
 )
 
 func NewHandler(config Config, worker *Worker, secret, reviewerToken string) http.Handler {
-	h := handler{config: config, worker: worker, secret: []byte(secret), token: reviewerToken}
+	return NewRegistryHandler(Registry{strings.ToLower(config.Provider.GitHub): config}, worker, secret, reviewerToken)
+}
+
+func NewRegistryHandler(registry Registry, worker *Worker, secret, reviewerToken string) http.Handler {
+	h := handler{registry: registry, worker: worker, secret: []byte(secret), token: reviewerToken}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
 	mux.HandleFunc("GET /migrations", h.reviewer(h.list))
 	mux.HandleFunc("GET /migrations/{id}", h.reviewer(h.get))
+	mux.HandleFunc("GET /migrations/{id}/retirement", h.reviewer(h.retirement))
+	mux.HandleFunc("POST /migrations/{id}/retirement", h.reviewer(h.scheduleRetirement))
+	mux.HandleFunc("DELETE /migrations/{id}/retirement", h.reviewer(h.scheduleRetirement))
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/patch", h.reviewer(h.patch))
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/report", h.reviewer(h.report))
+	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/checks", h.reviewer(h.checks))
 	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/approve", h.reviewer(h.approve))
 	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/retry", h.reviewer(h.retry))
 	return mux
 }
 
 type handler struct {
-	config Config
-	worker *Worker
-	secret []byte
-	token  string
+	registry Registry
+	worker   *Worker
+	secret   []byte
+	token    string
 }
 
 func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +65,12 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
 		return
 	}
-	if r.Header.Get("X-GitHub-Event") != "pull_request" {
+	switch event := r.Header.Get("X-GitHub-Event"); event {
+	case "push", "check_run":
+		h.downstreamWebhook(w, event, body)
+		return
+	case "pull_request":
+	default:
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -72,18 +86,19 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid pull request payload", http.StatusBadRequest)
 		return
 	}
-	if !strings.EqualFold(event.Repository.FullName, h.config.Provider.GitHub) ||
+	config, registered := h.registry[strings.ToLower(event.Repository.FullName)]
+	if !registered ||
 		!slices.Contains([]string{"opened", "synchronize", "reopened", "edited"}, event.Action) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	p := Pull{Repository: h.config.Provider.GitHub, Number: event.Number,
+	p := Pull{Repository: config.Provider.GitHub, Number: event.Number,
 		Base: event.PullRequest.Base.SHA, Head: event.PullRequest.Head.SHA}
 	if p.Number <= 0 || !shaPattern.MatchString(p.Head) || !shaPattern.MatchString(p.Base) {
 		http.Error(w, "PR number and full base/head SHAs are required", http.StatusBadRequest)
 		return
 	}
-	id, created, err := h.worker.store.enqueue(p, h.config)
+	id, created, err := h.worker.store.enqueue(p, config)
 	if err != nil {
 		fail(w, err)
 		return
@@ -109,8 +124,13 @@ func (h handler) reviewer(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (h handler) list(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, http.StatusOK, h.worker.store.list())
+func (h handler) list(w http.ResponseWriter, r *http.Request) {
+	items, err := h.worker.store.list(r.URL.Query().Get("provider"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	sendJSON(w, http.StatusOK, items)
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +148,7 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		Report          string  `json:"report_url,omitempty"`
 		Patch           string  `json:"patch_url,omitempty"`
 		Draft           string  `json:"draft_url,omitempty"`
+		Checks          string  `json:"checks_url,omitempty"`
 		Attempts        int     `json:"analysis_attempts"`
 		PublishAttempts int     `json:"publish_attempts"`
 		Error           string  `json:"error,omitempty"`
@@ -144,14 +165,54 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		if job.Patch != "" && job.Tree != "" {
 			v.Patch = path + "/patch"
 		}
+		if job.DraftURL != "" && job.Target != nil && len(job.Target.Checks) > 0 {
+			v.Checks = path + "/checks"
+		}
 		jobs = append(jobs, v)
 	}
 	sendJSON(w, http.StatusOK, struct {
-		ID      string    `json:"id"`
-		Pull    Pull      `json:"pull_request"`
-		Created time.Time `json:"created_at"`
-		Jobs    []view    `json:"jobs"`
-	}{m.ID, m.Pull, m.Created, jobs})
+		ID            string    `json:"id"`
+		Pull          Pull      `json:"pull_request"`
+		Created       time.Time `json:"created_at"`
+		Jobs          []view    `json:"jobs"`
+		RetirementURL string    `json:"retirement_url"`
+	}{m.ID, m.Pull, m.Created, jobs, "/migrations/" + m.ID + "/retirement"})
+}
+
+func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
+	m, err := h.worker.store.get(r.PathValue("id"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if m.Retirement == nil {
+		fail(w, errNotFound)
+		return
+	}
+	sendJSON(w, http.StatusOK, m.Retirement)
+}
+
+func (h handler) scheduleRetirement(w http.ResponseWriter, r *http.Request) {
+	enable := r.Method == http.MethodPost
+	if enable && h.worker.github.token == "" {
+		http.Error(w, "retirement tracking needs DOCREVIEW_GITHUB_TOKEN", http.StatusServiceUnavailable)
+		return
+	}
+	watch, err := h.worker.store.scheduleRetirement(r.PathValue("id"), enable, time.Now().UTC())
+	if errors.Is(err, errRetirementNotConfigured) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	h.worker.notifyRetirements()
+	status := http.StatusOK
+	if enable {
+		status = http.StatusAccepted
+	}
+	sendJSON(w, status, watch)
 }
 
 func statusReason(status Status) string {
@@ -174,11 +235,7 @@ func (h handler) job(r *http.Request) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(m.Jobs, func(job Job) bool { return job.Name == r.PathValue("job") })
-	if i < 0 {
-		return nil, errNotFound
-	}
-	return &m.Jobs[i], nil
+	return m.job(r.PathValue("job"))
 }
 
 func (h handler) patch(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +264,35 @@ func (h handler) report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sendJSON(w, http.StatusOK, job.Report)
+}
+
+func (h handler) checks(w http.ResponseWriter, r *http.Request) {
+	job, err := h.job(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if job.DraftURL == "" || job.Target == nil {
+		fail(w, errNotFound)
+		return
+	}
+	if h.worker.publisher == nil {
+		fail(w, errPublishUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	result, err := h.worker.publisher.draftValidation(ctx, job)
+	if err != nil {
+		if errors.Is(err, errConflict) {
+			fail(w, err)
+		} else {
+			slog.Warn("could not read downstream checks", "job", job.Name, "error", err)
+			http.Error(w, "downstream checks unavailable", http.StatusBadGateway)
+		}
+		return
+	}
+	sendJSON(w, http.StatusOK, result)
 }
 
 func (h handler) approve(w http.ResponseWriter, r *http.Request) {

@@ -1,6 +1,6 @@
 # DocReview · API 变更与迁移 Agent
 
-DocReview 是一个 Go 编写的跨仓库 API 迁移 Agent。它从接口 PR 找到受影响的 Markdown 示例和 Go 调用方，为各仓库生成带证据的补丁，跟踪校验、人工审核和草稿 PR 发布。
+DocReview 是一个 Go 编写的跨仓库 API 迁移 Agent。它从接口 PR 找到受影响的 Markdown 示例和 Go 调用方，为各仓库生成带证据的补丁，跟踪审核、草稿 PR 发布和旧字段退役的阻塞项。
 
 ## 迁移服务
 
@@ -26,16 +26,79 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 
 | HTTP 接口 | 用途 |
 | --- | --- |
-| `GET /migrations` | 列出迁移 ID |
+| `GET /migrations` | 列出迁移 ID，可用 `?provider=owner/repo` 按上游筛选 |
 | `GET /migrations/{id}` | 查询各任务状态、固定提交、审计和产物链接 |
+| `GET /migrations/{id}/retirement` | 查看退役跟踪状态、最近证据和变化记录 |
+| `POST /migrations/{id}/retirement` | 开始跟踪、立即复查或恢复已暂停的跟踪 |
+| `DELETE /migrations/{id}/retirement` | 暂停跟踪，保留证据和变化记录 |
 | `GET /migrations/{id}/jobs/{job}/report` | 查看字段变更、文件位置、证据与模型追踪 |
 | `GET /migrations/{id}/jobs/{job}/patch` | 下载可审阅补丁 |
+| `GET /migrations/{id}/jobs/{job}/checks` | 查看下游草稿当前提交的必需 CI 检查 |
 | `POST /migrations/{id}/jobs/{job}/approve` | 提交包含 `revision` 和 `patch_sha256` 的 JSON，批准看到的补丁 |
 | `POST /migrations/{id}/jobs/{job}/retry` | 重试单个失败任务。下游分支更新后重新分析并审批 |
 
 以上接口均使用 `Authorization: Bearer <DOCREVIEW_REVIEW_TOKEN>`。本地任务审批后记录为 `approved`。设置了 GitHub 下游的任务，审批后会创建草稿并记录链接。发布时检查上游 PR 和下游目标分支，找回由该次审批产生的已有草稿。人工审核任务可能带有部分补丁，供维护者下载参考。
 
-迁移记录按上游仓库、PR 编号和两端提交去重。单实例用原子替换写入本地 JSON，重启时恢复中断任务。补丁在临时 Git 索引上校验，服务进程只处理源码和 Git 对象。业务测试由下游 CI 执行，Windows 本地演示会在已知的示例仓库里运行 Go 测试。
+迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
+
+### 使用 PostgreSQL 运行多个实例
+
+先设置环境变量 `DOCREVIEW_POSTGRES_DSN`，指向各实例共同使用的数据库。首次启动会创建所需表和索引。同一实例仍按原来的方式设置 GitHub、Webhook 和审核凭据。各实例应使用同一份注册表，并能在相同的绝对路径读写登记的 Git 镜像。
+
+在两个终端里分别运行下面的命令。第一条监听 8080，第二条监听 8081。
+
+~~~powershell
+go run ./cmd/docreview serve -config registry.json -store postgres -listen 127.0.0.1:8080
+go run ./cmd/docreview serve -config registry.json -store postgres -listen 127.0.0.1:8081
+~~~
+
+每条任务领取后持有四分钟租约，执行超时为三分钟。正常退出会释放租约，异常退出后其他实例会接管已过期的任务。结果写入需验证当前租约，退役复查还会验证当前跟踪版本。审批、补丁和审计记录与任务状态一起提交。发布重试沿用现有的确定性分支命名，优先找回已创建的草稿。
+
+迁移既有状态时，先停止使用该目录的本地实例，再运行 `go run ./cmd/docreview import-state -state out/migrations`。命令返回导入和已存在的记录数。再次导入会保留数据库里的现有记录。
+
+PostgreSQL 集成测试使用独立测试库。将 `DOCREVIEW_TEST_POSTGRES_DSN` 设置为 PostgreSQL URL，然后运行 `go test -v -run '^TestPostgres' ./internal/migration`。测试会为每个场景创建临时 schema，并在结束后清理。
+
+### 旧字段退役门禁
+
+分阶段迁移时，先发布同时接受旧键和新键的 API，再为旧键加上显式替代字段标注。示例中的 `event_types` 标注了 `x-docreview-replaced-by: eventTypes`。删除旧键的 PR 可以触发迁移补丁，同时等待所有已登记的下游迁完。自动改名要求两键在兼容版本里共存，且声明的字段结构在退役前后相同。[兼容契约示例](examples/migration/openapi-compatible.yaml)
+
+在每个下游配置 `github`、`branch` 和 `required_checks`。检查使用 GitHub 上的任务名和 App slug。例如 `{"name":"consumer-contract","app":"github-actions"}`。下游测试应验证迁移前后的业务行为，并在草稿 PR 和目标分支上都运行。草稿的 `/checks` 会读取其当前提交，退役门禁使用下游目标分支的当前提交。
+
+~~~powershell
+go build -o dist/docreview.exe ./cmd/docreview
+.\dist\docreview.exe gate -config path/to/registry.json -base $baseSha -head $headSha -out out/retirement.json
+~~~
+
+`gate` 检查 OpenAPI 现有 JSON 请求对象的顶层字段退役。它要求每个登记下游的目标分支有可识别的相关 Go 调用，且扫描无旧键命中或待人工核实的请求，所有已登记的 CI 检查也在同一提交上通过。缺少证据、CI 失败或分支在扫描期间变化时，报告会给出阻塞原因。退出码 `0` 表示通过或当前契约没有退役项，`1` 表示卡在下游，`2` 表示输入或运行错误。
+
+接入上游公开演示仓库时，可复制 [工作流样例](examples/migration/retirement-workflow.yml)，填入已发布的 DocReview 提交，将可信配置放到上游的 `.docreview/retirement.json`。样例将每个公开下游克隆到 `../../consumers/<name>`（相对配置），可从 [注册配置](examples/migration/registry.example.json) 调整路径。把 `DocReview retirement` 加为上游分支的必需检查。下游迁移合入并通过目标分支 CI 后，重新运行上游 PR 的检查。私有仓库可用已有 Git 镜像与能读取目标仓库 Checks 的 `DOCREVIEW_GITHUB_TOKEN` 在可信运行环境里调用 CLI。[GitHub 必需检查](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
+
+可离线运行 `go test -v -run 'TestRetirementGate|TestDraftChecks' ./internal/migration`，检查兼容阶段放行、旧请求阻塞、旧提交的绿灯失效、两仓库完成后放行，以及检查期间下游分支发生变化的情况。
+
+### 持续跟踪退役
+
+对于已登记的上游 PR，审核员可以开启持续跟踪。服务会定期读取每个下游的当前提交和 CI，并更新退役状态。服务重启后会恢复未暂停的跟踪。默认每分钟复查一次，可通过 `serve -retirement-interval 30s` 调整。开启时需要 `DOCREVIEW_GITHUB_TOKEN`，并且每个登记下游都需要 GitHub 分支与必需检查配置。
+
+~~~powershell
+$headers = @{ Authorization = "Bearer $env:DOCREVIEW_REVIEW_TOKEN" }
+$watch = "http://127.0.0.1:8080/migrations/$migrationId/retirement"
+Invoke-RestMethod $watch -Method Post -Headers $headers
+Invoke-RestMethod $watch -Headers $headers
+~~~
+
+响应包含当前状态、上次检查时间、下次计划时间和最近的报告。变化记录会保存阻塞原因以及下游提交，最多保留 32 条。上游 PR 关闭或其提交改变时，旧快照的跟踪停止。遇到 GitHub 暂时不可用，当前状态会标为 `unavailable`，报告的生成时间可在 `report_checked_at` 查看。GitHub 上的必需检查由上面的门禁工作流提供。
+
+### 管理多个上游服务
+
+`serve` 支持在一份注册表里用 `services` 配置多个上游。每个上游独立登记契约、下游仓库、Go 扫描范围和必需检查。共享下游可以在不同服务中配置不同的扫描范围。单上游仍可用原有 `provider` 和 `consumers` 格式。[多上游配置示例](examples/migration/registry.multi.example.json)
+
+~~~powershell
+go run ./cmd/docreview serve -config registry.json -retirement-workers 2
+~~~
+
+上游的 Pull requests 与下游的 Pushes、Check runs 事件都发到 `POST /webhooks/github` 并使用同一个验签密钥。推送按登记的仓库和分支路由，CI 完成事件还会匹配任务名与 App。服务只加速已开启的退役跟踪，并合并待执行的复查。每条迁移持久化最近 64 个事件标识，重启后也能识别这些重复事件。复查时仍重新读取目标分支和对应提交的 CI。事件缺失时，定期复查继续运行。[GitHub Webhook 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+
+退役复查与生成补丁的队列独立运行，默认最多同时执行两条，可通过 `-retirement-workers` 调整。测试包含两个上游和三个下游，其中一个下游被共享。共享 CI 事件会触发两条相关复查，独享分支的推送只触发一条；一个上游响应慢时，另一个仍可以完成。可运行 `go test -v -run TestSharedDownstreamRoutesAcrossServices ./internal/migration` 离线验收。
 
 ## 跨仓库迁移演示
 

@@ -14,6 +14,7 @@
       "repo": "../../repos/event-cli",
       "roots": ["."],
       "hosts": ["api.example.test"],
+      "required_checks": [{"name": "consumer-contract", "app": "github-actions"}],
       "fetch": true
     },
     {
