@@ -2,12 +2,14 @@ package migration
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"docreview/internal/source"
@@ -61,9 +63,15 @@ func consumerRevision(ctx context.Context, target *Consumer) (string, error) {
 		if _, err := git(ctx, target.Repo, "", "check-ref-format", branch); err != nil {
 			return "", err
 		}
-		ref = "refs/docreview/consumers/" + target.Name
+		// Each process reads the ref it fetched, even when mirrors are shared.
+		ref = "refs/docreview/fetch/" + rand.Text()
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			git(cleanup, target.Repo, "", "update-ref", "-d", ref)
+		}()
 		remote := "https://github.com/" + target.GitHub + ".git"
-		if _, err := git(ctx, target.Repo, "", "fetch", "--no-tags", "--no-write-fetch-head", "--",
+		if _, err := git(ctx, target.Repo, "", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--",
 			remote, "+"+branch+":"+ref); err != nil {
 			return "", err
 		}

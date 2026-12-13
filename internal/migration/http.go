@@ -125,7 +125,12 @@ func (h handler) reviewer(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (h handler) list(w http.ResponseWriter, r *http.Request) {
-	sendJSON(w, http.StatusOK, h.worker.store.list(r.URL.Query().Get("provider")))
+	items, err := h.worker.store.list(r.URL.Query().Get("provider"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	sendJSON(w, http.StatusOK, items)
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
@@ -230,11 +235,7 @@ func (h handler) job(r *http.Request) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(m.Jobs, func(job Job) bool { return job.Name == r.PathValue("job") })
-	if i < 0 {
-		return nil, errNotFound
-	}
-	return &m.Jobs[i], nil
+	return m.job(r.PathValue("job"))
 }
 
 func (h handler) patch(w http.ResponseWriter, r *http.Request) {

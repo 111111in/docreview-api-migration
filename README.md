@@ -39,7 +39,24 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 
 以上接口均使用 `Authorization: Bearer <DOCREVIEW_REVIEW_TOKEN>`。本地任务审批后记录为 `approved`。设置了 GitHub 下游的任务，审批后会创建草稿并记录链接。发布时检查上游 PR 和下游目标分支，找回由该次审批产生的已有草稿。人工审核任务可能带有部分补丁，供维护者下载参考。
 
-迁移记录按上游仓库、PR 编号和两端提交去重。单实例用原子替换写入本地 JSON，重启时恢复中断任务。补丁在临时 Git 索引上校验，服务进程只处理源码和 Git 对象。业务测试由下游 CI 执行，Windows 本地演示会在已知的示例仓库里运行 Go 测试。
+迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
+
+### 使用 PostgreSQL 运行多个实例
+
+先设置环境变量 `DOCREVIEW_POSTGRES_DSN`，指向各实例共同使用的数据库。首次启动会创建所需表和索引。同一实例仍按原来的方式设置 GitHub、Webhook 和审核凭据。各实例应使用同一份注册表，并能在相同的绝对路径读写登记的 Git 镜像。
+
+在两个终端里分别运行下面的命令。第一条监听 8080，第二条监听 8081。
+
+~~~powershell
+go run ./cmd/docreview serve -config registry.json -store postgres -listen 127.0.0.1:8080
+go run ./cmd/docreview serve -config registry.json -store postgres -listen 127.0.0.1:8081
+~~~
+
+每条任务领取后持有四分钟租约，执行超时为三分钟。正常退出会释放租约，异常退出后其他实例会接管已过期的任务。结果写入需验证当前租约，退役复查还会验证当前跟踪版本。审批、补丁和审计记录与任务状态一起提交。发布重试沿用现有的确定性分支命名，优先找回已创建的草稿。
+
+迁移既有状态时，先停止使用该目录的本地实例，再运行 `go run ./cmd/docreview import-state -state out/migrations`。命令返回导入和已存在的记录数。再次导入会保留数据库里的现有记录。
+
+PostgreSQL 集成测试使用独立测试库。将 `DOCREVIEW_TEST_POSTGRES_DSN` 设置为 PostgreSQL URL，然后运行 `go test -v -run '^TestPostgres' ./internal/migration`。测试会为每个场景创建临时 schema，并在结束后清理。
 
 ### 旧字段退役门禁
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"docreview/internal/contract"
 	"docreview/internal/impact"
@@ -22,6 +23,16 @@ type transportFunc func(*http.Request) (*http.Response, error)
 func (f transportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestGitHubDraftRecoversLostResponse(t *testing.T) {
+	verifyDraftRecovery(t, nil, nil)
+}
+
+func TestPostgresDraftHandoffReusesPublication(t *testing.T) {
+	_, first, second := postgresTestStores(t)
+	verifyDraftRecovery(t, first, second)
+}
+
+func verifyDraftRecovery(t *testing.T, first, second *PostgresStore) {
+	t.Helper()
 	ctx := t.Context()
 	repo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repo, "request.go"), []byte("package client\n"), 0600); err != nil {
@@ -156,13 +167,45 @@ func TestGitHubDraftRecoversLostResponse(t *testing.T) {
 		t.Fatal("published stale migration")
 	}
 	stale = false
+	if first != nil {
+		first.leaseFor = 2 * time.Second
+		job.transition(PublishQueued, "approved")
+		m.Created, m.Jobs = time.Now().UTC(), []Job{*job}
+		if inserted, err := first.insert(m); err != nil || !inserted {
+			t.Fatalf("persist approval: %t %v", inserted, err)
+		}
+		var err error
+		m, job, err = first.claim()
+		if err != nil || job == nil || job.Status != Publishing {
+			t.Fatalf("first publication claim: %+v %v", job, err)
+		}
+	}
 	if _, err := g.draft(ctx, m, job); err == nil {
 		t.Fatal("expected unrecoverable response loss on first attempt")
+	}
+	if second != nil {
+		job = waitForPostgresJob(t, second)
+		if job.Status != Publishing || job.PublishAttempts != 2 {
+			t.Fatalf("second publication claim: %+v", job)
+		}
 	}
 	if result, err := g.draft(ctx, m, job); err != nil || result != url {
 		t.Fatalf("recover existing draft: %s %v", result, err)
 	}
 	if createBranch != 1 || createPull != 1 {
 		t.Fatalf("duplicate publication: %d branches, %d PRs", createBranch, createPull)
+	}
+	if second != nil {
+		if err := second.editClaimed(m.ID, job, func(stored *Job) error {
+			stored.DraftURL = url
+			stored.transition(Published, url)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		persisted, err := first.get(m.ID)
+		if err != nil || persisted.Jobs[0].DraftURL != url || persisted.Jobs[0].Status != Published {
+			t.Fatalf("draft recovery was not persisted: %+v %v", persisted, err)
+		}
 	}
 }

@@ -131,23 +131,31 @@ func (s *Store) scheduleRetirement(id string, enable bool, now time.Time) (*Reti
 	if err != nil {
 		return nil, err
 	}
+	changed, err := setRetirement(m, enable, now)
+	if err != nil || !changed {
+		return m.Retirement, err
+	}
+	return m.Retirement, s.save(m)
+}
+
+func setRetirement(m *Migration, enable bool, now time.Time) (bool, error) {
 	if enable {
 		if _, err := m.retirementConfig(); err != nil {
-			return nil, err
+			return false, err
 		}
 	}
 	if m.Retirement == nil {
 		if !enable {
-			return nil, errNotFound
+			return false, errNotFound
 		}
 		m.Retirement = new(RetirementWatch)
 	}
 	w := m.Retirement
 	if !enable && w.State == RetirementPaused {
-		return w, nil
+		return false, nil
 	}
 	if enable && w.State == RetirementPending {
-		return w, nil
+		return false, nil
 	}
 	w.Generation++
 	w.NextCheck = time.Time{}
@@ -157,7 +165,7 @@ func (s *Store) scheduleRetirement(id string, enable bool, now time.Time) (*Reti
 	} else {
 		w.observe(now, RetirementPaused, "", nil)
 	}
-	return w, s.save(m)
+	return true, nil
 }
 
 func (s *Store) nextRetirement(now time.Time) (*Migration, time.Time, error) {
@@ -203,6 +211,11 @@ func (s *Store) finishRetirement(m *Migration, result retirementResult, now time
 	if w == nil || w.Generation != m.Retirement.Generation {
 		return nil // A reviewer paused or requested a new evaluation.
 	}
+	recordRetirement(w, result, now, interval)
+	return s.save(current)
+}
+
+func recordRetirement(w *RetirementWatch, result retirementResult, now time.Time, interval time.Duration) {
 	w.CheckedAt = now
 	w.NextCheck = now.Add(interval)
 	switch result.state {
@@ -216,7 +229,6 @@ func (s *Store) finishRetirement(m *Migration, result retirementResult, now time
 		w.ReportAt = now
 	}
 	w.observe(now, result.state, result.reason, result.report)
-	return s.save(current)
 }
 
 // releaseRetirement must be called with the store locked.
@@ -226,6 +238,13 @@ func (s *Store) releaseRetirement(m *Migration) bool {
 	}
 	delete(s.inFlight, m.ID)
 	return true
+}
+
+func (s *Store) abandonRetirement(m *Migration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releaseRetirement(m)
+	return nil
 }
 
 func (w *Worker) evaluateRetirement(ctx context.Context, m *Migration) retirementResult {
@@ -300,10 +319,10 @@ func (w *Worker) runRetirements(ctx context.Context) error {
 		cancel()
 		tasks.Wait()
 		close(completed)
-		w.store.mu.Lock()
-		defer w.store.mu.Unlock()
 		for done := range completed {
-			w.store.releaseRetirement(done.migration)
+			if err := w.store.abandonRetirement(done.migration); err != nil {
+				slog.Warn("could not release retirement task", "migration", done.migration.ID, "error", err)
+			}
 		}
 	}()
 	running := 0
@@ -317,7 +336,7 @@ func (w *Worker) runRetirements(ctx context.Context) error {
 			if m != nil {
 				running++
 				tasks.Go(func() {
-					child, stop := context.WithTimeout(ctx, 3*time.Minute)
+					child, stop := context.WithTimeout(ctx, taskTimeout)
 					defer stop()
 					completed <- completion{m, w.evaluateRetirement(child, m)}
 				})
@@ -327,6 +346,12 @@ func (w *Worker) runRetirements(ctx context.Context) error {
 		}
 		var timer *time.Timer
 		var tick <-chan time.Time
+		if poll := w.store.pollInterval(); running < w.retirementWorkers && poll > 0 {
+			pollAt := time.Now().Add(poll)
+			if next.IsZero() || pollAt.Before(next) {
+				next = pollAt
+			}
+		}
 		if !next.IsZero() {
 			timer = time.NewTimer(time.Until(next))
 			tick = timer.C
@@ -344,10 +369,7 @@ func (w *Worker) runRetirements(ctx context.Context) error {
 		if done.migration != nil {
 			running--
 			if ctx.Err() != nil {
-				w.store.mu.Lock()
-				w.store.releaseRetirement(done.migration)
-				w.store.mu.Unlock()
-				return nil
+				return w.store.abandonRetirement(done.migration)
 			}
 			if err := w.store.finishRetirement(done.migration, done.result, time.Now().UTC(), w.retirementInterval); err != nil {
 				return err

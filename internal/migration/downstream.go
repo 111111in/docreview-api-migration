@@ -92,23 +92,10 @@ func (s *Store) signalRetirements(signal downstreamSignal, now time.Time) (int, 
 		if err != nil {
 			return scheduled, err
 		}
-		w := m.Retirement
-		if slices.Contains(w.RecentEvents, signal.id) || !slices.ContainsFunc(m.Jobs, func(j Job) bool {
-			return signal.matches(j.Target)
-		}) {
-			continue
-		}
-		const receiptLimit = 64
-		w.RecentEvents = append(w.RecentEvents, signal.id)
-		if len(w.RecentEvents) > receiptLimit {
-			w.RecentEvents = slices.Clone(w.RecentEvents[len(w.RecentEvents)-receiptLimit:])
-		}
 		active, running := s.inFlight[id]
-		wake := w.NextCheck.After(now) || running && active == w.Generation
-		if wake {
-			w.Generation++
-			w.NextCheck = now
-			w.observe(now, RetirementPending, "downstream_event", nil)
+		changed, wake := applyDownstreamSignal(m, signal, now, running && active == m.Retirement.Generation)
+		if !changed {
+			continue
 		}
 		if err := s.save(m); err != nil {
 			return scheduled, err
@@ -120,6 +107,25 @@ func (s *Store) signalRetirements(signal downstreamSignal, now time.Time) (int, 
 	return scheduled, nil
 }
 
+func applyDownstreamSignal(m *Migration, signal downstreamSignal, now time.Time, running bool) (changed, wake bool) {
+	w := m.Retirement
+	if w == nil || w.NextCheck.IsZero() || slices.Contains(w.RecentEvents, signal.id) ||
+		!slices.ContainsFunc(m.Jobs, func(j Job) bool { return signal.matches(j.Target) }) {
+		return false, false
+	}
+	const receiptLimit = 64
+	w.RecentEvents = append(w.RecentEvents, signal.id)
+	if len(w.RecentEvents) > receiptLimit {
+		w.RecentEvents = slices.Clone(w.RecentEvents[len(w.RecentEvents)-receiptLimit:])
+	}
+	wake = w.NextCheck.After(now) || running
+	if wake {
+		w.Generation++
+		w.NextCheck = now
+		w.observe(now, RetirementPending, "downstream_event", nil)
+	}
+	return true, wake
+}
 func (h handler) downstreamWebhook(w http.ResponseWriter, kind string, body []byte) {
 	signal, err := decodeDownstreamSignal(kind, body)
 	if err != nil {

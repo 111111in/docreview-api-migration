@@ -21,7 +21,7 @@ type publisher interface {
 }
 
 type Worker struct {
-	store              *Store
+	store              StateStore
 	options            review.Options
 	publisher          publisher
 	github             *github
@@ -31,7 +31,7 @@ type Worker struct {
 	retirementWake     chan struct{}
 }
 
-func NewWorker(store *Store, options review.Options, githubToken string) *Worker {
+func NewWorker(store StateStore, options review.Options, githubToken string) *Worker {
 	g := newGitHub(githubToken)
 	w := &Worker{store: store, options: options, github: g, retirementInterval: time.Minute, retirementWorkers: 2,
 		wake: make(chan struct{}, 1), retirementWake: make(chan struct{}, 1)}
@@ -73,17 +73,17 @@ func (w *Worker) runJobs(ctx context.Context) error {
 			return err
 		}
 		if j == nil {
-			select {
-			case <-ctx.Done():
-			case <-w.wake:
-			}
+			waitForWork(ctx, w.wake, w.store.pollInterval())
 			continue
 		}
-		jobCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		jobCtx, cancel := context.WithTimeout(ctx, taskTimeout)
 		err = w.process(jobCtx, m, j)
 		cancel()
 		if ctx.Err() != nil {
-			return nil // The last persisted running state is recovered on restart.
+			return w.store.abandonJob(m.ID, j)
+		}
+		if errors.Is(err, errLeaseLost) {
+			continue
 		}
 		if err != nil {
 			failure := Failed
@@ -100,15 +100,32 @@ func (w *Worker) runJobs(ctx context.Context) error {
 			j.transition(failure, "")
 			slog.Warn("migration job failed", "migration", m.ID, "job", j.Name, "status", failure, "error", err)
 		}
-		if err := w.store.edit(m.ID, j.Name, func(stored *Job) error {
+		if err := w.store.editClaimed(m.ID, j, func(stored *Job) error {
 			*stored = *j
 			return nil
 		}); err != nil {
+			if errors.Is(err, errLeaseLost) {
+				continue
+			}
 			return err
 		}
 		slog.Info("migration job finished", "migration", m.ID, "job", j.Name, "status", j.Status)
 	}
 	return nil
+}
+
+func waitForWork(ctx context.Context, wake <-chan struct{}, poll time.Duration) {
+	var tick <-chan time.Time
+	if poll > 0 {
+		timer := time.NewTimer(poll)
+		defer timer.Stop()
+		tick = timer.C
+	}
+	select {
+	case <-ctx.Done():
+	case <-wake:
+	case <-tick:
+	}
 }
 
 func (w *Worker) process(ctx context.Context, m *Migration, j *Job) error {
@@ -140,7 +157,7 @@ func (w *Worker) analyze(ctx context.Context, m *Migration, j *Job) error {
 			}
 			j.Revision = revision
 		}
-		if err := w.store.edit(m.ID, j.Name, func(stored *Job) error {
+		if err := w.store.editClaimed(m.ID, j, func(stored *Job) error {
 			stored.Revision = j.Revision
 			return nil
 		}); err != nil {
