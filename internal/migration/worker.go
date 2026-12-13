@@ -21,16 +21,19 @@ type publisher interface {
 }
 
 type Worker struct {
-	store     *Store
-	options   review.Options
-	publisher publisher
-	wake      chan struct{}
+	store              *Store
+	options            review.Options
+	publisher          publisher
+	github             *github
+	retirementInterval time.Duration
+	wake               chan struct{}
 }
 
 func NewWorker(store *Store, options review.Options, githubToken string) *Worker {
-	w := &Worker{store: store, options: options, wake: make(chan struct{}, 1)}
+	g := newGitHub(githubToken)
+	w := &Worker{store: store, options: options, github: g, retirementInterval: time.Minute, wake: make(chan struct{}, 1)}
 	if githubToken != "" {
-		w.publisher = newGitHub(githubToken)
+		w.publisher = g
 	}
 	return w
 }
@@ -44,14 +47,42 @@ func (w *Worker) notify() {
 
 func (w *Worker) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
+		tracked, next, err := w.store.nextRetirement(time.Now())
+		if err != nil {
+			return err
+		}
+		if tracked != nil {
+			checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+			result := w.evaluateRetirement(checkCtx, tracked)
+			cancel()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := w.store.finishRetirement(tracked, result, time.Now().UTC(), w.retirementInterval); err != nil {
+				return err
+			}
+		}
 		m, j, err := w.store.claim()
 		if err != nil {
 			return err
 		}
 		if j == nil {
+			if tracked != nil {
+				continue
+			}
+			var timer *time.Timer
+			var tick <-chan time.Time
+			if !next.IsZero() {
+				timer = time.NewTimer(time.Until(next))
+				tick = timer.C
+			}
 			select {
 			case <-ctx.Done():
 			case <-w.wake:
+			case <-tick:
+			}
+			if timer != nil {
+				timer.Stop()
 			}
 			continue
 		}

@@ -23,6 +23,9 @@ func NewHandler(config Config, worker *Worker, secret, reviewerToken string) htt
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
 	mux.HandleFunc("GET /migrations", h.reviewer(h.list))
 	mux.HandleFunc("GET /migrations/{id}", h.reviewer(h.get))
+	mux.HandleFunc("GET /migrations/{id}/retirement", h.reviewer(h.retirement))
+	mux.HandleFunc("POST /migrations/{id}/retirement", h.reviewer(h.scheduleRetirement))
+	mux.HandleFunc("DELETE /migrations/{id}/retirement", h.reviewer(h.scheduleRetirement))
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/patch", h.reviewer(h.patch))
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/report", h.reviewer(h.report))
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/checks", h.reviewer(h.checks))
@@ -153,11 +156,48 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		jobs = append(jobs, v)
 	}
 	sendJSON(w, http.StatusOK, struct {
-		ID      string    `json:"id"`
-		Pull    Pull      `json:"pull_request"`
-		Created time.Time `json:"created_at"`
-		Jobs    []view    `json:"jobs"`
-	}{m.ID, m.Pull, m.Created, jobs})
+		ID            string    `json:"id"`
+		Pull          Pull      `json:"pull_request"`
+		Created       time.Time `json:"created_at"`
+		Jobs          []view    `json:"jobs"`
+		RetirementURL string    `json:"retirement_url"`
+	}{m.ID, m.Pull, m.Created, jobs, "/migrations/" + m.ID + "/retirement"})
+}
+
+func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
+	m, err := h.worker.store.get(r.PathValue("id"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if m.Retirement == nil {
+		fail(w, errNotFound)
+		return
+	}
+	sendJSON(w, http.StatusOK, m.Retirement)
+}
+
+func (h handler) scheduleRetirement(w http.ResponseWriter, r *http.Request) {
+	enable := r.Method == http.MethodPost
+	if enable && h.worker.github.token == "" {
+		http.Error(w, "retirement tracking needs DOCREVIEW_GITHUB_TOKEN", http.StatusServiceUnavailable)
+		return
+	}
+	watch, err := h.worker.store.scheduleRetirement(r.PathValue("id"), enable, time.Now().UTC())
+	if errors.Is(err, errRetirementNotConfigured) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	h.worker.notify()
+	status := http.StatusOK
+	if enable {
+		status = http.StatusAccepted
+	}
+	sendJSON(w, status, watch)
 }
 
 func statusReason(status Status) string {

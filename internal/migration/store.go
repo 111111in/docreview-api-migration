@@ -68,11 +68,12 @@ type Job struct {
 }
 
 type Migration struct {
-	ID       string    `json:"id"`
-	Pull     Pull      `json:"pull_request"`
-	Provider Provider  `json:"provider"`
-	Created  time.Time `json:"created_at"`
-	Jobs     []Job     `json:"jobs"`
+	ID         string           `json:"id"`
+	Pull       Pull             `json:"pull_request"`
+	Provider   Provider         `json:"provider"`
+	Created    time.Time        `json:"created_at"`
+	Jobs       []Job            `json:"jobs"`
+	Retirement *RetirementWatch `json:"retirement,omitempty"`
 }
 
 func (j *Job) transition(status Status, note string) {
@@ -88,11 +89,12 @@ var (
 // Each migration is saved as one atomic replacement, including its audit and artifacts.
 // An OS lock gives the directory a single writer and is released on process exit.
 type Store struct {
-	mu    sync.Mutex
-	dir   string
-	lock  *os.File
-	ids   []string
-	queue []jobKey
+	mu          sync.Mutex
+	dir         string
+	lock        *os.File
+	ids         []string
+	queue       []jobKey
+	retirements map[string]time.Time
 }
 
 type jobKey struct{ id, name string }
@@ -109,7 +111,7 @@ func OpenStore(dir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open migration state lock: %w", err)
 	}
-	store := &Store{dir: dir, lock: lock}
+	store := &Store{dir: dir, lock: lock, retirements: make(map[string]time.Time)}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		lock.Close()
@@ -124,6 +126,7 @@ func OpenStore(dir string) (*Store, error) {
 				return nil, err
 			}
 			store.ids = append(store.ids, id)
+			store.indexRetirement(m)
 			for _, job := range m.Jobs {
 				switch job.Status {
 				case Queued, Analyzing, PublishQueued, Publishing:
@@ -168,7 +171,11 @@ func (s *Store) save(m *Migration) error {
 	if err := errors.Join(writeErr, temp.Close()); err != nil {
 		return err
 	}
-	return os.Rename(temp.Name(), filepath.Join(s.dir, m.ID+".json"))
+	if err := os.Rename(temp.Name(), filepath.Join(s.dir, m.ID+".json")); err != nil {
+		return err
+	}
+	s.indexRetirement(m)
+	return nil
 }
 
 func (s *Store) enqueue(p Pull, c Config) (string, bool, error) {

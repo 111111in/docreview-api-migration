@@ -21,6 +21,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	statePath := flags.String("state", "out/migrations", "Persistent migration state directory")
 	address := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	mode := flags.String("mode", review.Links, "Provider documentation mode: rules, context, links, or model")
+	retirementInterval := flags.Duration("retirement-interval", time.Minute, "Reevaluation interval for tracked API retirements")
 	llm := registerModel(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -51,11 +52,14 @@ func serveMigrations(ctx context.Context, args []string) error {
 		return err
 	}
 	defer store.Close()
+	worker := migration.NewWorker(store, options, os.Getenv("DOCREVIEW_GITHUB_TOKEN"))
+	if err := worker.SetRetirementInterval(*retirementInterval); err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", *address)
 	if err != nil {
 		return err
 	}
-	worker := migration.NewWorker(store, options, os.Getenv("DOCREVIEW_GITHUB_TOKEN"))
 	server := &http.Server{
 		Handler: migration.NewHandler(config, worker, secret, reviewer), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,

@@ -91,10 +91,16 @@ type githubPull struct {
 	Body   string    `json:"body"`
 }
 
-func (g *github) checkCurrent(ctx context.Context, m *Migration, job *Job, repo string) error {
+func (g *github) currentPull(ctx context.Context, pull Pull) (githubPull, error) {
 	var upstream githubPull
-	upstreamURL := fmt.Sprintf("/repos/%s/pulls/%d", m.Pull.Repository, m.Pull.Number)
-	if err := g.call(ctx, http.MethodGet, upstreamURL, nil, &upstream); err != nil {
+	route := fmt.Sprintf("/repos/%s/pulls/%d", pull.Repository, pull.Number)
+	err := g.call(ctx, http.MethodGet, route, nil, &upstream)
+	return upstream, err
+}
+
+func (g *github) checkCurrent(ctx context.Context, m *Migration, job *Job, repo string) error {
+	upstream, err := g.currentPull(ctx, m.Pull)
+	if err != nil {
 		return err
 	}
 	if upstream.State != "open" || upstream.Head.SHA != m.Pull.Head || upstream.Base.SHA != m.Pull.Base {

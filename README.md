@@ -1,6 +1,6 @@
 # DocReview · API 变更与迁移 Agent
 
-DocReview 是一个 Go 编写的跨仓库 API 迁移 Agent。它从接口 PR 找到受影响的 Markdown 示例和 Go 调用方，为各仓库生成带证据的补丁，跟踪校验、人工审核和草稿 PR 发布。
+DocReview 是一个 Go 编写的跨仓库 API 迁移 Agent。它从接口 PR 找到受影响的 Markdown 示例和 Go 调用方，为各仓库生成带证据的补丁，跟踪审核、草稿 PR 发布和旧字段退役的阻塞项。
 
 ## 迁移服务
 
@@ -28,6 +28,9 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 | --- | --- |
 | `GET /migrations` | 列出迁移 ID |
 | `GET /migrations/{id}` | 查询各任务状态、固定提交、审计和产物链接 |
+| `GET /migrations/{id}/retirement` | 查看退役跟踪状态、最近证据和变化记录 |
+| `POST /migrations/{id}/retirement` | 开始跟踪、立即复查或恢复已暂停的跟踪 |
+| `DELETE /migrations/{id}/retirement` | 暂停跟踪，保留证据和变化记录 |
 | `GET /migrations/{id}/jobs/{job}/report` | 查看字段变更、文件位置、证据与模型追踪 |
 | `GET /migrations/{id}/jobs/{job}/patch` | 下载可审阅补丁 |
 | `GET /migrations/{id}/jobs/{job}/checks` | 查看下游草稿当前提交的必需 CI 检查 |
@@ -54,6 +57,19 @@ go build -o dist/docreview.exe ./cmd/docreview
 接入上游公开演示仓库时，可复制 [工作流样例](examples/migration/retirement-workflow.yml)，填入已发布的 DocReview 提交，将可信配置放到上游的 `.docreview/retirement.json`。样例将每个公开下游克隆到 `../../consumers/<name>`（相对配置），可从 [注册配置](examples/migration/registry.example.json) 调整路径。把 `DocReview retirement` 加为上游分支的必需检查。下游迁移合入并通过目标分支 CI 后，重新运行上游 PR 的检查。私有仓库可用已有 Git 镜像与能读取目标仓库 Checks 的 `DOCREVIEW_GITHUB_TOKEN` 在可信运行环境里调用 CLI。[GitHub 必需检查](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
 
 可离线运行 `go test -v -run 'TestRetirementGate|TestDraftChecks' ./internal/migration`，检查兼容阶段放行、旧请求阻塞、旧提交的绿灯失效、两仓库完成后放行，以及检查期间下游分支发生变化的情况。
+
+### 持续跟踪退役
+
+对于已登记的上游 PR，审核员可以开启持续跟踪。服务会定期读取每个下游的当前提交和 CI，并更新退役状态。服务重启后会恢复未暂停的跟踪。默认每分钟复查一次，可通过 `serve -retirement-interval 30s` 调整。开启时需要 `DOCREVIEW_GITHUB_TOKEN`，并且每个登记下游都需要 GitHub 分支与必需检查配置。
+
+~~~powershell
+$headers = @{ Authorization = "Bearer $env:DOCREVIEW_REVIEW_TOKEN" }
+$watch = "http://127.0.0.1:8080/migrations/$migrationId/retirement"
+Invoke-RestMethod $watch -Method Post -Headers $headers
+Invoke-RestMethod $watch -Headers $headers
+~~~
+
+响应包含当前状态、上次检查时间、下次计划时间和最近的报告。变化记录会保存阻塞原因以及下游提交，最多保留 32 条。上游 PR 关闭或其提交改变时，旧快照的跟踪停止。遇到 GitHub 暂时不可用，当前状态会标为 `unavailable`，报告的生成时间可在 `report_checked_at` 查看。GitHub 上的必需检查由上面的门禁工作流提供。
 
 ## 跨仓库迁移演示
 
