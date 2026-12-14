@@ -82,3 +82,21 @@ func TestOpenAPIBudgetCountsFieldsAcrossOperations(t *testing.T) {
 		t.Fatalf("expected comparison cancellation, got %v", err)
 	}
 }
+
+func TestExistingOpaqueRequestRequiresReviewWhenContractChanges(t *testing.T) {
+	const fixture = `{"openapi":"3.1.0","paths":{"/events":{"post":{"requestBody":{"content":{"application/json":{"schema":{"anyOf":[{"type":"object","properties":{"title":{"type":"string"}}}]}}}}}}}}`
+	base, err := Parse(t.Context(), []byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown := UnverifiedRetirements(base, base); len(unknown) != 0 {
+		t.Fatalf("unchanged contract should not require another review: %v", unknown)
+	}
+	head, err := Parse(t.Context(), []byte(strings.Replace(fixture, `"title"`, `"label"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown := UnverifiedRetirements(base, head); !slices.Equal(unknown, []string{"POST /events"}) {
+		t.Fatalf("expected existing opaque operation to be blocked: %v", unknown)
+	}
+}

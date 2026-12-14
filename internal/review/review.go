@@ -136,6 +136,9 @@ func Run(ctx context.Context, base, head source.Snapshot, opts Options) (*Report
 		original := string(data)
 		page := document.Markdown(path, original)
 		s.report.Examples += len(page.Examples)
+		if s.report.Examples > 4096 {
+			return nil, fmt.Errorf("documentation analysis exceeds 4096 request examples")
+		}
 		pages[path] = page
 		if len(page.Examples) > 0 {
 			texts[path] = original

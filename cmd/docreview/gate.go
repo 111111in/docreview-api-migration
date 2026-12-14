@@ -17,12 +17,17 @@ func checkRetirement(ctx context.Context, args []string) (bool, error) {
 	repo := flags.String("repo", "", "Override the provider Git checkout")
 	base := flags.String("base", "", "Provider PR base commit SHA")
 	head := flags.String("head", "", "Provider PR head commit SHA")
+	pull := flags.Int("pull", 0, "PR number for a fresh guarded merge")
+	merge := flags.Bool("merge", false, "Merge the exact verified pull request head")
+	branch := flags.String("target-branch", "", "Explicit target branch for the guarded merge")
 	out := flags.String("out", "", "Also save the verification evidence to a JSON file")
 	if err := flags.Parse(args); err != nil {
 		return false, err
 	}
-	if *configPath == "" || *base == "" || *head == "" || flags.NArg() != 0 {
-		return false, fmt.Errorf("gate requires -config FILE, -base SHA and -head SHA")
+	plain := !*merge && *base != "" && *head != "" && *pull == 0 && *branch == ""
+	guarded := *merge && *pull > 0 && *branch != "" && *base == "" && *head == ""
+	if *configPath == "" || flags.NArg() != 0 || (!plain && !guarded) {
+		return false, fmt.Errorf("gate requires -config FILE and either -base SHA -head SHA or -merge -pull NUMBER -target-branch BRANCH")
 	}
 	config, err := migration.LoadConfig(*configPath)
 	if err != nil {
@@ -36,7 +41,13 @@ func checkRetirement(ctx context.Context, args []string) (bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	result, err := migration.CheckRetirement(ctx, config, *base, *head, os.Getenv("DOCREVIEW_GITHUB_TOKEN"))
+	var result *migration.GateReport
+	readToken := os.Getenv("DOCREVIEW_GITHUB_TOKEN")
+	if guarded {
+		result, err = migration.VerifyAndMergeRetirement(ctx, config, *pull, *branch, readToken, os.Getenv("DOCREVIEW_MERGE_TOKEN"))
+	} else {
+		result, err = migration.CheckRetirement(ctx, config, *base, *head, readToken)
+	}
 	if err != nil {
 		return false, err
 	}

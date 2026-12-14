@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 
 	"github.com/lib/pq"
 )
@@ -98,7 +97,7 @@ func (s *Store) readScopedFile(ctx context.Context, id string, identity principa
 	if !exists || !identity.permits(summary.Pull.Repository) {
 		return nil, errNotFound
 	}
-	file, err := os.Open(filepath.Join(s.dir, id+".json"))
+	file, err := s.root.Open(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errNotFound
 	}

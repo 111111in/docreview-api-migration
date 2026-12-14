@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 
 	"docreview/internal/contract"
@@ -42,6 +43,67 @@ type GateBuild struct {
 
 func CheckRetirement(ctx context.Context, config Config, base, head, githubToken string) (*GateReport, error) {
 	return checkRetirement(ctx, config, base, head, newGitHub(githubToken))
+}
+
+// VerifyAndMergeRetirement performs a fresh check for operators whose upstream
+// repository has no merge queue. GitHub still enforces its branch rules.
+func VerifyAndMergeRetirement(ctx context.Context, config Config, number int, branch, readToken, mergeToken string) (*GateReport, error) {
+	return verifyAndMergeRetirement(ctx, config, number, branch, newGitHub(readToken), newGitHub(mergeToken))
+}
+
+func verifyAndMergeRetirement(ctx context.Context, config Config, number int, branch string, reader, merger *github) (*GateReport, error) {
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
+	if number < 1 || branch == "" || merger.token == "" {
+		return nil, fmt.Errorf("guarded merge requires a pull request, target branch, and dedicated merge token")
+	}
+	pull := Pull{Repository: config.Provider.GitHub, Number: number}
+	first, err := reader.currentPull(ctx, pull)
+	if err != nil {
+		return nil, err
+	}
+	if first.State != "open" || first.Draft || first.Base.Ref != branch ||
+		!shaPattern.MatchString(first.Base.SHA) || !shaPattern.MatchString(first.Head.SHA) {
+		return nil, fmt.Errorf("pull request is not open, ready, and targeting the requested branch: %w", errConflict)
+	}
+	pull.Base, pull.Head = first.Base.SHA, first.Head.SHA
+	if _, _, err := providerSnapshots(ctx, &Migration{Pull: pull, Provider: config.Provider}); err != nil {
+		return nil, err
+	}
+	report, err := checkRetirement(ctx, config, pull.Base, pull.Head, reader)
+	if err != nil || !report.Ready {
+		return report, err
+	}
+	if report.Base != pull.Base || report.Head != pull.Head {
+		return report, fmt.Errorf("pull request must include the current target branch before merging: %w", errConflict)
+	}
+	current, err := reader.currentPull(ctx, pull)
+	if err != nil {
+		return report, err
+	}
+	if current.State != "open" || current.Draft || current.Base != first.Base || current.Head != first.Head {
+		return report, errSuperseded
+	}
+	repo := "/repos/" + config.Provider.GitHub
+	currentBase, err := reader.branchRevision(ctx, repo, branch)
+	if err != nil {
+		return report, err
+	}
+	if currentBase != pull.Base {
+		return report, errSuperseded
+	}
+	var result struct {
+		Merged bool `json:"merged"`
+	}
+	err = merger.call(ctx, http.MethodPut, fmt.Sprintf("%s/pulls/%d/merge", repo, number), map[string]any{"sha": pull.Head, "bypass_rules": false}, &result)
+	if err != nil {
+		return report, err
+	}
+	if !result.Merged {
+		return report, fmt.Errorf("GitHub did not merge the verified pull request: %w", errConflict)
+	}
+	return report, nil
 }
 
 func checkRetirement(ctx context.Context, config Config, base, head string, g *github) (*GateReport, error) {

@@ -61,6 +61,7 @@ type Operation struct {
 	Definition  string
 	Fields      map[string]Field
 	BodyExample map[string]any
+	hasJSONBody bool
 }
 
 type Field struct {
@@ -201,6 +202,7 @@ func (d *Document) populateBody(op *Operation, rawBody any, pointer string, budg
 	}
 	content, _ := body["content"].(map[string]any)
 	media, _ := content["application/json"].(map[string]any)
+	_, op.hasJSONBody = content["application/json"]
 	rawSchema, ok := media["schema"].(map[string]any)
 	if !ok {
 		return nil
@@ -348,13 +350,26 @@ func (d *Document) Validator(pointer string) (*jsonschema.Schema, error) {
 	return compiled, nil
 }
 
-// UnverifiedRetirements identifies previously trackable request objects that
-// no longer have a shape the field comparison can examine.
+// UnverifiedRetirements identifies lost coverage and existing opaque JSON
+// bodies whose referenced definitions may have changed in the same document.
 func UnverifiedRetirements(base, head *Document) []string {
 	var operations []string
+	changedDocument := false
+	checkedDocument := false
 	for key, previous := range base.Operations {
-		if current := head.Operations[key]; previous.Pointer != "" && (current == nil || current.Pointer == "") {
+		current := head.Operations[key]
+		if previous.Pointer != "" && (current == nil || current.Pointer == "") {
 			operations = append(operations, key)
+			continue
+		}
+		if previous.hasJSONBody && previous.Pointer == "" {
+			if !checkedDocument {
+				changedDocument = !reflect.DeepEqual(base.raw, head.raw)
+				checkedDocument = true
+			}
+			if changedDocument {
+				operations = append(operations, key)
+			}
 		}
 	}
 	slices.Sort(operations)

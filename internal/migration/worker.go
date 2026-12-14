@@ -129,10 +129,8 @@ func (w *Worker) runJobs(ctx context.Context) error {
 			j.transition(failure, note)
 			slog.Warn("migration job failed", "migration", m.ID, "job", j.Name, "status", failure, "error", err)
 		}
-		if err := w.store.editClaimed(m.ID, j, func(stored *Job) error {
-			*stored = *j
-			return nil
-		}); err != nil {
+		err = w.persistJobResult(m.ID, j)
+		if err != nil {
 			if errors.Is(err, errLeaseLost) {
 				continue
 			}
@@ -140,6 +138,32 @@ func (w *Worker) runJobs(ctx context.Context) error {
 		}
 		slog.Info("migration job finished", "migration", m.ID, "job", j.Name, "status", j.Status)
 	}
+	return nil
+}
+
+func (w *Worker) persistJobResult(id string, job *Job) error {
+	err := w.store.editClaimed(id, job, func(stored *Job) error {
+		*stored = *job
+		return nil
+	})
+	if !permanentSnapshotError(err) {
+		return err
+	}
+	slog.Warn("migration result rejected by storage", "migration", id, "job", job.Name, "error", err)
+	var fallback Job
+	if err := w.store.editClaimed(id, job, func(stored *Job) error {
+		failure := Failed
+		if stored.Status == Publishing {
+			failure = PublishFailed
+		}
+		stored.Error = err.Error()
+		stored.transition(failure, "result rejected by storage")
+		fallback = *stored
+		return nil
+	}); err != nil {
+		return err
+	}
+	*job = fallback
 	return nil
 }
 
@@ -234,10 +258,19 @@ func (w *Worker) analyze(ctx context.Context, m *Migration, j *Job) error {
 			return f.Status != impact.PatchReady
 		})
 	}
-	j.Report, err = json.Marshal(report)
+	if len(j.Patch) > maxJobArtifact {
+		j.Patch = ""
+		return errSnapshotTooLarge
+	}
+	data, err := json.Marshal(report)
 	if err != nil {
 		return err
 	}
+	if len(data) > maxJobArtifact {
+		j.Patch = ""
+		return errSnapshotTooLarge
+	}
+	j.Report = data
 	if j.Patch != "" {
 		tree, err := verifyPatch(ctx, repo, j.Revision, j.Patch, false)
 		if err != nil {

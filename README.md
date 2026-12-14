@@ -95,6 +95,8 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 
 每个实例最多同时读取并验签 8 次 Webhook 投递。验签前按 TCP 对端 IP 分配额度（IPv6 按 `/64` 聚合），每个来源最多同时验签 2 次、每分钟 120 次，单个请求体上限 2 MiB。验签通过后另有每实例每分钟 120 次、每仓库每分钟 60 次的处理额度。服务按直接连接的对端计数。经反向代理接入时，代理层可根据 GitHub 官方网段放行 Webhook。证据包每个实例最多同时导出 2 次，每分钟共 20 次，每个身份每分钟 6 次。触发请求预算时返回 HTTP 429 和 `Retry-After`，ZIP 内容解压后超过 32 MiB 时返回 HTTP 413。[GitHub Webhook 接入建议](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
 
+直接监听非回环地址时，必须用 `-webhook-sources` 配置允许的 TCP 来源 CIDR，多个网段用逗号分隔。从 GitHub 直接接收时，使用 GitHub `/meta` 返回的 `hooks` 网段，并定期更新。经代理接收时，将应用限制到实际代理对端，由代理在转发前限制 GitHub 来源。应用以 TCP 对端为准。
+
 收到 429 或遇到服务中断时，可在仓库的 **Settings → Webhooks → Recent deliveries** 查看失败记录并选择 **Redeliver**。如果只需恢复上游 PR 当前状态，也可以从工作台重新导入 PR。重复投递同一快照沿用已有迁移记录。下游事件丢失时，已开启的退役跟踪仍会定时复查。[GitHub 重发投递说明](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks)
 
 迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
@@ -104,6 +106,8 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 自动 Git 拉取按镜像串行执行。应用拒绝已达 2 GiB 的镜像，并在拉取过程中抽样检查单次增长是否达到 256 MiB。抽样检查允许短时超量；部署时应将镜像放在设有文件系统配额的独立卷上。已超额的镜像由维护者处理。
 
 如需清理历史证据，显式设置 `-evidence-retention 2160h`（90 天）。服务每小时清理超期、已结束且没有活动跟踪的迁移报告和补丁，保留迁移 ID、提交、校验值和审核记录。未审批、失败待重试及跟踪中的迁移保留证据。默认关闭自动清理；启用后，原报告和补丁应从独立备份恢复。
+
+本地状态目录和快照只允许服务账号及操作系统管理员访问。Windows 由服务创建带独立 DACL 的状态目录。升级前已存在的非空共享目录会被拒绝，需先核验现有快照的完整性，再将经确认的状态导入受保护的位置。单个任务的报告和补丁各限 4 MiB，单条写入快照限 16 MiB，每个本地状态目录或 PostgreSQL 状态 schema 的逻辑证据总量限 4 GiB。达到总量上限后，仍可查询或减少已有证据；新的证据会被拒绝。超限或不被 PostgreSQL 接受的任务结果会记录为该任务失败，队列继续处理其他任务。部署时仍由文件系统配额控制 WAL、索引和历史元数据占用。
 
 ### 使用 PostgreSQL 运行多个实例
 
@@ -135,9 +139,11 @@ go build -o dist/docreview.exe ./cmd/docreview
 .\dist\docreview.exe gate -config path/to/registry.json -base $baseSha -head $headSha -out out/retirement.json
 ~~~
 
-`gate` 检查 OpenAPI 现有 JSON 请求对象的顶层字段退役。每个登记下游需要在可信配置中声明完整的 `build_targets`，包含 `goos`、`goarch`，以及部署使用的可选 `tags` 与 `cgo`。门禁按构建目标检查每个退役操作的调用覆盖，并将缺少覆盖的操作列入 `builds`。未配置目标、扫描不完整、旧键仍存在或有待核实调用时，门禁阻塞。全部下游完成扫描后，门禁再次核对 CI 结果和分支提交。原本可分析的请求对象被移除或变成无法分析的结构时，`unverified_operations` 会列出待人工复核的操作。退出码 `0` 表示通过或当前契约没有退役项，`1` 表示门禁阻塞，`2` 表示输入或运行错误。
+`gate` 检查 OpenAPI 现有 JSON 请求对象的顶层字段退役。每个登记下游需要在可信配置中声明完整的 `build_targets`，包含 `goos`、`goarch`，以及部署使用的可选 `tags` 与 `cgo`。门禁按构建目标检查每个退役操作的调用覆盖，并将缺少覆盖的操作列入 `builds`。未配置目标、扫描不完整、旧键仍存在或有待核实调用时，门禁阻塞。识别到无法绑定目标操作的标准库 HTTP 调用时，会要求人工核验。全部下游完成扫描后，门禁再次核对 CI 结果和分支提交。原本可分析的请求对象被移除或变成无法分析的结构，或者包含既有不支持结构的契约发生变化时，`unverified_operations` 会列出待人工复核的操作。退出码 `0` 表示通过或当前契约没有退役项，`1` 表示门禁阻塞，`2` 表示输入或运行错误。
 
 在上游仓库部署 [工作流样例](examples/migration/retirement-workflow.yml) 时，填入已发布的 DocReview 提交，将可信配置放到 `.docreview/retirement.json`。样例将公开下游克隆到相对配置文件的 `../../consumers/<name>`。启用上游目标分支的 **Require merge queue**，将 `DocReview retirement` 设为必需检查，并保护工作流和配置。PR 检查供入队使用，合并队列会用 `merge_group` 的新提交重新扫描并读取下游 CI，因此旧 PR 结果不能替代队列检查。跨仓库验证仍是一次快照检查，GitHub 不提供跨仓库合并事务。未启用合并队列时，将该工作流结果作为人工复核证据。私有仓库可用已有 Git 镜像与能读取目标仓库 Checks 的 `DOCREVIEW_GITHUB_TOKEN` 在可信环境里调用 CLI。[GitHub 合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+
+个人仓库可由已授权发布人员在可信环境内运行 `go run ./cmd/docreview gate -config registry.json -merge -pull 42 -target-branch main`。命令读取当前 PR 的提交，从头核验下游，并在请求合并前再次检查上游分支，以预期的 PR head SHA 调用 GitHub 合并接口。`DOCREVIEW_MERGE_TOKEN` 是独立、仅限该上游仓库的合并凭据。保护分支仍应维持所需检查、严格更新和审核要求。此命令不会改变仓库权限，也不会限制其他有权合并的人员；如需强制该路径，应由仓库管理员把合并权交给可信发布流程。 [GitHub 合并 PR API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 
 可离线运行 `go test -v -run 'TestRetirementGate|TestDraftChecks' ./internal/migration`，检查兼容阶段放行、旧请求阻塞、旧提交的绿灯失效、两仓库完成后放行，以及检查期间下游分支发生变化的情况。
 

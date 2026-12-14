@@ -168,11 +168,24 @@ func lockedMigration(ctx context.Context, tx *sql.Tx, id string) (*Migration, er
 }
 
 func saveMigration(ctx context.Context, tx *sql.Tx, m *Migration) error {
-	data, err := json.Marshal(m)
+	data, err := marshalSnapshot(m)
 	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE docreview_migrations SET document = $2::jsonb, updated_at = now() WHERE id = $1", m.ID, string(data))
+	return postgresSnapshotError(err)
+}
+
+func postgresSnapshotError(err error) error {
+	var failure *pq.Error
+	if errors.As(err, &failure) {
+		if failure.Code == "P5401" {
+			return errEvidenceStorageFull
+		}
+		if failure.Code.Class() == "22" {
+			return fmt.Errorf("%w (PostgreSQL %s)", errInvalidSnapshot, failure.Code)
+		}
+	}
 	return err
 }
 
@@ -208,14 +221,14 @@ func (s *PostgresStore) insertMigration(m *Migration, enforceAdmission bool) (bo
 				return err
 			}
 		}
-		data, err := json.Marshal(m)
+		data, err := marshalSnapshot(m)
 		if err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO docreview_migrations (id, provider, created_at, document)
 			VALUES ($1, $2, $3, $4::jsonb) ON CONFLICT (id) DO NOTHING`, m.ID, strings.ToLower(m.Pull.Repository), m.Created, string(data))
 		if err != nil {
-			return err
+			return postgresSnapshotError(err)
 		}
 		n, err := result.RowsAffected()
 		if err != nil || n == 0 {

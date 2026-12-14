@@ -37,3 +37,51 @@ CREATE TABLE IF NOT EXISTS docreview_downstreams (
     migration_id text NOT NULL REFERENCES docreview_migrations(id) ON DELETE CASCADE,
     PRIMARY KEY (repo, migration_id)
 );
+
+CREATE TABLE IF NOT EXISTS docreview_evidence_budget (
+    singleton boolean PRIMARY KEY CHECK (singleton),
+    bytes bigint NOT NULL CHECK (bytes >= 0)
+);
+
+CREATE OR REPLACE FUNCTION docreview_evidence_bytes(snapshot jsonb) RETURNS bigint
+LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT coalesce((SELECT sum(coalesce(octet_length(job->>'patch'), 0)::bigint +
+                                    coalesce(octet_length(job->>'report'), 0))
+                     FROM jsonb_array_elements(coalesce(nullif(snapshot->'jobs', 'null'::jsonb), '[]'::jsonb)) AS job), 0)::bigint
+           + coalesce(octet_length(snapshot #>> '{retirement,last_report}'), 0)
+$$;
+
+LOCK TABLE docreview_migrations IN SHARE ROW EXCLUSIVE MODE;
+INSERT INTO docreview_evidence_budget (singleton, bytes)
+SELECT true, coalesce(sum(docreview_evidence_bytes(document)), 0)::bigint
+FROM docreview_migrations
+HAVING NOT EXISTS (SELECT 1 FROM docreview_evidence_budget)
+ON CONFLICT (singleton) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION docreview_charge_evidence() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE
+    delta bigint := 0;
+    updated bigint;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        delta := delta - docreview_evidence_bytes(OLD.document);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        delta := delta + docreview_evidence_bytes(NEW.document);
+    END IF;
+    IF delta <> 0 THEN
+        UPDATE docreview_evidence_budget SET bytes = bytes + delta
+        WHERE singleton AND (delta < 0 OR bytes + delta <= 4294967296);
+        GET DIAGNOSTICS updated = ROW_COUNT;
+        IF updated = 0 THEN
+            RAISE EXCEPTION USING ERRCODE = 'P5401', MESSAGE = 'migration evidence storage quota exceeded';
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER docreview_evidence_budget_trigger
+AFTER INSERT OR UPDATE OF document OR DELETE ON docreview_migrations
+FOR EACH ROW EXECUTE FUNCTION docreview_charge_evidence();

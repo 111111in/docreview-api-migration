@@ -2,11 +2,14 @@ package migration
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -125,6 +128,7 @@ type StateStore interface {
 type Store struct {
 	mu              sync.Mutex
 	dir             string
+	root            *os.Root
 	lock            *os.File
 	ids             []string
 	newest          []browseCursor
@@ -133,6 +137,8 @@ type Store struct {
 	retirements     map[string]time.Time
 	retirementRepos map[string]map[string]struct{}
 	inFlight        map[string]uint64
+	evidenceBytes   map[string]int64
+	totalEvidence   int64
 }
 
 type jobKey struct{ id, name string }
@@ -142,30 +148,61 @@ func OpenStore(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := prepareStateDirectory(dir); err != nil {
 		return nil, err
 	}
-	lock, err := lockDirectory(filepath.Join(dir, ".lock"))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			root.Close()
+		}
+	}()
+	if err := verifyOpenedState(root, ".", true); err != nil {
+		return nil, err
+	}
+	if _, err := root.Lstat(".lock"); err == nil {
+		if err := verifyOpenedState(root, ".lock", false); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	lock, err := lockStateRoot(root)
 	if err != nil {
 		return nil, fmt.Errorf("open migration state lock: %w", err)
 	}
-	store := &Store{dir: dir, lock: lock, retirements: make(map[string]time.Time),
-		summaries:       make(map[string]migrationSummary),
+	store := &Store{dir: dir, root: root, lock: lock, retirements: make(map[string]time.Time),
+		summaries: make(map[string]migrationSummary), evidenceBytes: make(map[string]int64),
 		retirementRepos: make(map[string]map[string]struct{}), inFlight: make(map[string]uint64)}
-	entries, err := os.ReadDir(dir)
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		lock.Close()
 		return nil, err
 	}
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".json")
-		if ok && idPattern.MatchString(id) && entry.Type().IsRegular() {
+		if ok && idPattern.MatchString(id) {
+			if err := verifyOpenedState(root, entry.Name(), false); err != nil {
+				lock.Close()
+				return nil, err
+			}
 			m, err := store.read(id)
 			if err != nil {
 				lock.Close()
 				return nil, err
 			}
 			store.ids = append(store.ids, id)
+			bytes, err := snapshotEvidenceBytes(m)
+			if err != nil {
+				lock.Close()
+				return nil, err
+			}
+			store.evidenceBytes[id] = bytes
+			store.totalEvidence += bytes
 			store.summaries[id] = summarizeMigration(m)
 			store.newest = append(store.newest, browseCursor{m.Created, id})
 			store.indexRetirement(m)
@@ -178,21 +215,30 @@ func OpenStore(dir string) (*Store, error) {
 		}
 	}
 	slices.SortFunc(store.newest, newestFirst)
+	opened = true
 	return store, nil
 }
 
-func (s *Store) Close() error { return s.lock.Close() }
+func (s *Store) Close() error { return errors.Join(s.lock.Close(), s.root.Close()) }
 
 func (s *Store) read(id string) (*Migration, error) {
 	if !idPattern.MatchString(id) {
 		return nil, errNotFound
 	}
-	data, err := os.ReadFile(filepath.Join(s.dir, id+".json"))
+	file, err := s.root.Open(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxSnapshotRead+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSnapshotRead {
+		return nil, errSnapshotTooLarge
 	}
 	var m Migration
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -202,22 +248,37 @@ func (s *Store) read(id string) (*Migration, error) {
 }
 
 func (s *Store) save(m *Migration) error {
-	temp, err := os.CreateTemp(s.dir, ".migration-*")
+	data, err := marshalSnapshot(m)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp.Name())
-	writeErr := json.NewEncoder(temp).Encode(m)
+	size, err := snapshotEvidenceBytes(m)
+	if err != nil {
+		return err
+	}
+	delta := size - s.evidenceBytes[m.ID]
+	if delta > 0 && s.totalEvidence+delta > maxStoredEvidence {
+		return errEvidenceStorageFull
+	}
+	name := ".migration-" + rand.Text()
+	temp, err := s.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer s.root.Remove(name)
+	_, writeErr := temp.Write(data)
 	if writeErr == nil {
 		writeErr = temp.Sync()
 	}
 	if err := errors.Join(writeErr, temp.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(temp.Name(), filepath.Join(s.dir, m.ID+".json")); err != nil {
+	if err := s.root.Rename(name, m.ID+".json"); err != nil {
 		return err
 	}
 	s.summaries[m.ID] = summarizeMigration(m)
+	s.evidenceBytes[m.ID] = size
+	s.totalEvidence += delta
 	s.indexRetirement(m)
 	return nil
 }

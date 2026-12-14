@@ -77,6 +77,30 @@ func TestPostgresLocalConnectorRejectsRemoteHostaddr(t *testing.T) {
 	}
 }
 
+func TestPostgresEvidenceQuotaAllowsMetadataAndRejectsNewArtifacts(t *testing.T) {
+	_, store, _ := postgresTestStores(t)
+	pull, config := postgresFixture(12)
+	id, _, err := store.enqueue(pull, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), "UPDATE docreview_evidence_budget SET bytes = $1", maxStoredEvidence); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.edit(id, "client", func(job *Job) error {
+		job.Report = json.RawMessage(`{"evidence":"sample"}`)
+		return nil
+	}); !errors.Is(err, errEvidenceStorageFull) {
+		t.Fatalf("expected quota rejection, got %v", err)
+	}
+	if err := store.edit(id, "client", func(job *Job) error {
+		job.Error = "metadata only"
+		return nil
+	}); err != nil {
+		t.Fatalf("metadata updates should work at the evidence quota: %v", err)
+	}
+}
+
 func TestPostgresRejectsPlaintextWithDefaultSettings(t *testing.T) {
 	dsn := os.Getenv("DOCREVIEW_TEST_POSTGRES_DSN")
 	u, err := url.Parse(dsn)

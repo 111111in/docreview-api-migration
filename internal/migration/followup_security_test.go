@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,7 +115,11 @@ func TestWebhookBudgetStopsBeforeReadingBody(t *testing.T) {
 	budget := &requestBudget{concurrent: 8, concurrentPerActor: 1}
 	h := handler{webhookIngress: budget, webhookPeerSeed: maphash.MakeSeed()}
 	r := httptest.NewRequest(http.MethodPost, "/webhooks/github", unreadWebhookBody{t})
-	peer := h.webhookPeer(r.RemoteAddr)
+	ip, err := webhookAddress(r.RemoteAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := h.webhookPeer(ip)
 	if !budget.acquire(httptest.NewRecorder(), peer, time.Now()) {
 		t.Fatal("could not reserve first slot")
 	}
@@ -150,6 +155,64 @@ func TestWebhookVerifiedBudgetIsIndependent(t *testing.T) {
 		if w.Code != tc.status {
 			t.Fatalf("want %d, got %d", tc.status, w.Code)
 		}
+	}
+}
+
+func TestWebhookSourceGateRunsBeforeBodyRead(t *testing.T) {
+	h := NewScopedHandler(nil, nil, LocalWebhookKey("unused"), Access{}, netip.MustParsePrefix("192.0.2.0/24"))
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/github", unreadWebhookBody{t})
+	r.RemoteAddr = "198.51.100.7:8080"
+	r.Header.Set("X-Forwarded-For", "192.0.2.20")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected direct-peer restriction, got %d", w.Code)
+	}
+}
+
+type rejectJobResult struct {
+	StateStore
+	rejected bool
+}
+
+func (s *rejectJobResult) editClaimed(id string, job *Job, edit func(*Job) error) error {
+	if !s.rejected {
+		s.rejected = true
+		return errInvalidSnapshot
+	}
+	return s.StateStore.editClaimed(id, job, edit)
+}
+
+func TestRejectedResultLeavesQueueAvailable(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	pull, config := postgresFixture(11)
+	if _, _, err := store.enqueue(pull, config); err != nil {
+		t.Fatal(err)
+	}
+	pull.Number++
+	if _, _, err := store.enqueue(pull, config); err != nil {
+		t.Fatal(err)
+	}
+	migration, job, err := store.claim()
+	if err != nil || job == nil {
+		t.Fatalf("claim: %v", err)
+	}
+	worker := NewWorker(&rejectJobResult{StateStore: store}, review.Options{}, "")
+	job.Report = json.RawMessage(`{"evidence":"sample"}`)
+	job.transition(Ready, "verified")
+	if err := worker.persistJobResult(migration.ID, job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != Failed || len(job.Report) != 0 {
+		t.Fatalf("expected minimal failed state, got %+v", job)
+	}
+	next, _, err := store.claim()
+	if err != nil || next == nil || next.ID != pull.id() {
+		t.Fatalf("expected next task to remain claimable: %+v, %v", next, err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	tlsKey := flags.String("tls-key", "", "Server TLS private key for direct HTTPS")
 	accessPath := flags.String("access", "", "JSON workspace identities and upstream repository permissions")
 	webhookPath := flags.String("webhooks", "", "JSON repository-to-webhook-secret environment variable mapping")
+	webhookSources := flags.String("webhook-sources", "", "Comma-separated CIDRs for direct GitHub webhook senders or an enforcing proxy")
 	localReview := flags.Bool("local-review", false, "Enable one local demo identity on a loopback address")
 	mode := flags.String("mode", review.Links, "Provider documentation mode: rules, context, links, or model")
 	retirementInterval := flags.Duration("retirement-interval", time.Minute, "Reevaluation interval for tracked API retirements")
@@ -47,6 +49,19 @@ func serveMigrations(ctx context.Context, args []string) error {
 	loopback := ip != nil && ip.IsLoopback()
 	if (*tlsCert == "") != (*tlsKey == "") || !loopback && *tlsCert == "" {
 		return fmt.Errorf("non-loopback listeners require both -tls-cert and -tls-key")
+	}
+	var sourceNets []netip.Prefix
+	if *webhookSources != "" {
+		for value := range strings.SplitSeq(*webhookSources, ",") {
+			prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+			if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() {
+				return fmt.Errorf("invalid webhook source CIDR %q", value)
+			}
+			sourceNets = append(sourceNets, prefix.Masked())
+		}
+	}
+	if !loopback && len(sourceNets) == 0 {
+		return fmt.Errorf("non-loopback listeners require -webhook-sources")
 	}
 	secret, reviewer := os.Getenv("DOCREVIEW_WEBHOOK_SECRET"), os.Getenv("DOCREVIEW_REVIEW_TOKEN")
 	registry, err := migration.LoadRegistry(*configPath)
@@ -117,7 +132,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	}
 	defer listener.Close()
 	server := &http.Server{
-		Handler: migration.NewScopedHandler(registry, worker, webhookKeys, access), ReadHeaderTimeout: 5 * time.Second,
+		Handler: migration.NewScopedHandler(registry, worker, webhookKeys, access, sourceNets...), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
 	}
 	ctx, cancel := context.WithCancel(ctx)

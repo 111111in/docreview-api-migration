@@ -32,8 +32,9 @@ func NewAccessHandler(registry Registry, worker *Worker, secret string, access A
 	return NewScopedHandler(registry, worker, LocalWebhookKey(secret), access)
 }
 
-func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, access Access) http.Handler {
+func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, access Access, sources ...netip.Prefix) http.Handler {
 	h := handler{registry: registry, worker: worker, keys: keys, access: access,
+		webhookSources:  slices.Clone(sources),
 		webhookPeerSeed: maphash.MakeSeed(),
 		webhookIngress:  &requestBudget{concurrent: 8, perActor: 120, concurrentPerActor: 2},
 		webhookBudget:   &requestBudget{concurrent: 8, perMinute: 120, perActor: 60},
@@ -65,6 +66,7 @@ type handler struct {
 	keys            WebhookKeys
 	access          Access
 	webhookPeerSeed maphash.Seed
+	webhookSources  []netip.Prefix
 	webhookIngress  *requestBudget
 	webhookBudget   *requestBudget
 	exportBudget    *requestBudget
@@ -135,20 +137,26 @@ func (b *requestBudget) release(actor string) {
 	b.mu.Unlock()
 }
 
-func (h handler) webhookPeer(address string) string {
+func webhookAddress(address string) (netip.Addr, error) {
 	host, _, _ := net.SplitHostPort(address)
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.WithZone("").Unmap()
-		if ip.Is6() {
-			ip = netip.PrefixFrom(ip, 64).Masked().Addr()
-		}
-		host = ip.String()
+	ip, err := netip.ParseAddr(host)
+	return ip.WithZone("").Unmap(), err
+}
+
+func (h handler) webhookPeer(ip netip.Addr) string {
+	if ip.Is6() {
+		ip = netip.PrefixFrom(ip, 64).Masked().Addr()
 	}
 	// Bound the number of entries while keeping budgets separate by TCP peer.
-	return strconv.FormatUint(maphash.String(h.webhookPeerSeed, host)%2048, 10)
+	return strconv.FormatUint(maphash.String(h.webhookPeerSeed, ip.String())%2048, 10)
 }
 
 func (h handler) verifyWebhook(w http.ResponseWriter, r *http.Request) ([]byte, string) {
+	ip, err := webhookAddress(r.RemoteAddr)
+	if len(h.webhookSources) > 0 && (err != nil || !slices.ContainsFunc(h.webhookSources, func(prefix netip.Prefix) bool { return prefix.Contains(ip) })) {
+		http.Error(w, "webhook source is not allowed", http.StatusForbidden)
+		return nil, ""
+	}
 	prefix, signature, _ := strings.Cut(r.Header.Get("X-Hub-Signature-256"), "=")
 	var received [sha256.Size]byte
 	if prefix != "sha256" || len(signature) != hex.EncodedLen(len(received)) {
@@ -159,7 +167,7 @@ func (h handler) verifyWebhook(w http.ResponseWriter, r *http.Request) ([]byte, 
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
 		return nil, ""
 	}
-	peer := h.webhookPeer(r.RemoteAddr)
+	peer := h.webhookPeer(ip)
 	if !h.webhookIngress.acquire(w, peer, time.Now()) {
 		return nil, ""
 	}
@@ -566,6 +574,8 @@ func fail(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, errSnapshotTooLarge):
 		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+	case errors.Is(err, errEvidenceStorageFull):
+		http.Error(w, err.Error(), http.StatusInsufficientStorage)
 	case errors.Is(err, errAtCapacity):
 		w.Header().Set("Retry-After", "3600")
 		http.Error(w, err.Error(), http.StatusTooManyRequests)

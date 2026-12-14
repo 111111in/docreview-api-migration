@@ -34,6 +34,7 @@ type analysis struct {
 	origins  map[types.Object]bool
 	uses     map[types.Object]int
 	marshal  map[types.Object]ast.Expr
+	requests map[types.Object]*ast.CallExpr
 	unstable map[types.Object]bool
 	locals   map[types.Object]ast.Expr
 	structs  map[*types.TypeName]*ast.TypeSpec
@@ -127,6 +128,8 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 		result.Warnings = append(result.Warnings, "未扫描到适用的 Go 源文件")
 	}
 	var diffs strings.Builder
+	changeEvidence := 0
+	const maxChangeEvidence = 8192
 	for _, key := range slices.Sorted(maps.Keys(groups)) {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -139,12 +142,19 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 		fileEdits := make(map[string][]patch.Edit)
 		for _, file := range files {
 			ast.Inspect(file.tree, func(node ast.Node) bool {
+				if changeEvidence > maxChangeEvidence || ctx.Err() != nil {
+					return false
+				}
 				call, ok := node.(*ast.CallExpr)
-				if !ok || ctx.Err() != nil {
+				if !ok {
 					return true
 				}
 				op, body, origin := a.matchRequest(call, c, doc)
 				if op == "" {
+					if !generatePatch && a.unverifiedRequest(call, c, doc) {
+						changeEvidence++
+						result.Warnings = append(result.Warnings, fmt.Sprintf("%s:%d: HTTP request could not be verified for retirement", file.name, fset.Position(call.Pos()).Line))
+					}
 					return true
 				}
 				result.Requests++
@@ -157,6 +167,10 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 				affected, replacements, evidence := a.evaluate(literal, changes[op])
 				if len(affected) == 0 {
 					return true
+				}
+				changeEvidence += len(affected)
+				if changeEvidence > maxChangeEvidence {
+					return false
 				}
 				if typeErr != nil {
 					evidence = "所在包类型检查不完整"
@@ -174,6 +188,9 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 				result.Findings = append(result.Findings, finding)
 				return true
 			})
+			if changeEvidence > maxChangeEvidence {
+				return result, fmt.Errorf("downstream scan exceeds the limit of %d evidence records", maxChangeEvidence)
+			}
 		}
 		for _, file := range files {
 			edits := fileEdits[file.name]
@@ -209,7 +226,8 @@ func analyzePackage(name string, files []inputFile, fset *token.FileSet, standar
 			Defs: make(map[*ast.Ident]types.Object),
 		},
 		origins: make(map[types.Object]bool), uses: make(map[types.Object]int),
-		marshal: make(map[types.Object]ast.Expr), unstable: make(map[types.Object]bool),
+		requests: make(map[types.Object]*ast.CallExpr),
+		marshal:  make(map[types.Object]ast.Expr), unstable: make(map[types.Object]bool),
 		locals: make(map[types.Object]ast.Expr), structs: make(map[*types.TypeName]*ast.TypeSpec), coverage: coverage,
 	}
 	asts := make([]*ast.File, 0, len(files))
@@ -260,6 +278,11 @@ func analyzePackage(name string, files []inputFile, fset *token.FileSet, standar
 							a.marshal[obj] = call.Args[0]
 						}
 					}
+					if ok && idOK && a.requestConstructor(call.Fun) {
+						if obj := a.info.Defs[id]; obj != nil {
+							a.requests[obj] = call
+						}
+					}
 				}
 			case *ast.UnaryExpr:
 				if n.Op == token.AND {
@@ -286,6 +309,11 @@ func (a *analysis) markUnstable(expr ast.Expr) {
 }
 
 func (a *analysis) packageFunction(expr ast.Expr, owner, name string) bool {
+	sig := a.functionSignature(expr, owner, name)
+	return sig != nil && sig.Recv() == nil
+}
+
+func (a *analysis) functionSignature(expr ast.Expr, owner, name string) *types.Signature {
 	var id *ast.Ident
 	switch node := ast.Unparen(expr).(type) {
 	case *ast.SelectorExpr:
@@ -295,10 +323,10 @@ func (a *analysis) packageFunction(expr ast.Expr, owner, name string) bool {
 	}
 	fn, ok := a.info.Uses[id].(*types.Func)
 	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != owner || fn.Name() != name {
-		return false
+		return nil
 	}
-	sig, ok := fn.Type().(*types.Signature)
-	return ok && sig.Recv() == nil
+	sig, _ := fn.Type().(*types.Signature)
+	return sig
 }
 
 func (a *analysis) stringValue(expr ast.Expr) (string, bool) {
@@ -307,6 +335,46 @@ func (a *analysis) stringValue(expr ast.Expr) (string, bool) {
 		return "", false
 	}
 	return constant.StringVal(value), true
+}
+
+func (a *analysis) requestConstructor(function ast.Expr) bool {
+	return a.packageFunction(function, "net/http", "NewRequest") || a.packageFunction(function, "net/http", "NewRequestWithContext")
+}
+
+func (a *analysis) unverifiedRequest(call *ast.CallExpr, consumer Consumer, doc *contract.Document) bool {
+	if a.requestConstructor(call.Fun) {
+		urlIndex := len(call.Args) - 2
+		if urlIndex < 0 {
+			return true
+		}
+		// An explicit URL with a different host is outside this registered API.
+		if literal, ok := a.stringValue(call.Args[urlIndex]); ok {
+			u, err := url.Parse(literal)
+			if err == nil && u.Host != "" && !slices.ContainsFunc(consumer.Hosts, func(host string) bool { return strings.EqualFold(host, u.Host) }) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, name := range []string{"Get", "Post", "PostForm", "Head"} {
+		if a.functionSignature(call.Fun, "net/http", name) != nil {
+			return true
+		}
+	}
+	if sig := a.functionSignature(call.Fun, "net/http", "Do"); sig == nil || sig.Recv() == nil {
+		return false
+	}
+	if len(call.Args) != 1 {
+		return true
+	}
+	if id, ok := ast.Unparen(call.Args[0]).(*ast.Ident); ok {
+		obj := a.info.Uses[id]
+		if request := a.requests[obj]; request != nil && !a.unstable[obj] {
+			op, _, _ := a.matchRequest(request, consumer, doc)
+			return op == "" && a.unverifiedRequest(request, consumer, doc)
+		}
+	}
+	return true
 }
 
 func (a *analysis) matchRequest(call *ast.CallExpr, c Consumer, doc *contract.Document) (string, ast.Expr, string) {

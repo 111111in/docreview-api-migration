@@ -73,6 +73,47 @@ func TestRetirementGateRequiresManualReviewForUnverifiedRequestObject(t *testing
 	}
 }
 
+func TestGuardedMergeUsesFreshChecksAndExactHead(t *testing.T) {
+	config, pull := fixtures(t, t.TempDir())
+	pull.Base = pull.Head
+	writeFixtureFile(t, filepath.Join(config.Provider.Repo, "release-note.txt"), "Routine release notes\n")
+	runGit(t, config.Provider.Repo, "", "add", "release-note.txt")
+	runGit(t, config.Provider.Repo, "", "commit", "-qm", "Add release notes")
+	pull.Head = runGit(t, config.Provider.Repo, "", "rev-parse", "HEAD")
+	reader, merger := newGitHub("reader"), newGitHub("operator")
+	base := pull.Base
+	reader.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/pulls/") {
+			return jsonResponse(t, githubPull{State: "open", Head: githubRef{SHA: pull.Head, Ref: "topic"}, Base: githubRef{SHA: pull.Base, Ref: "main"}}), nil
+		}
+		if strings.HasSuffix(r.URL.Path, "/git/ref/heads/main") {
+			return jsonResponse(t, map[string]githubRef{"object": {SHA: base}}), nil
+		}
+		t.Fatalf("unexpected read request: %s", r.URL.Path)
+		return nil, nil
+	})
+	merges := 0
+	merger.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		merges++
+		var body struct {
+			SHA    string `json:"sha"`
+			Bypass bool   `json:"bypass_rules"`
+		}
+		if r.Method != http.MethodPut || !strings.HasSuffix(r.URL.Path, "/merge") ||
+			json.NewDecoder(r.Body).Decode(&body) != nil || body.SHA != pull.Head || body.Bypass {
+			t.Fatalf("unexpected guarded merge request: %s %s %+v", r.Method, r.URL.Path, body)
+		}
+		return jsonResponse(t, map[string]bool{"merged": true}), nil
+	})
+	if report, err := verifyAndMergeRetirement(t.Context(), config, pull.Number, "main", reader, merger); err != nil || !report.Ready || merges != 1 {
+		t.Fatalf("expected verified merge: %+v %v", report, err)
+	}
+	base = strings.Repeat("f", 40)
+	if _, err := verifyAndMergeRetirement(t.Context(), config, pull.Number, "main", reader, merger); !errors.Is(err, errSuperseded) || merges != 1 {
+		t.Fatalf("changed base must stop the merge: %v, merges=%d", err, merges)
+	}
+}
+
 func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 	ctx := t.Context()
 	config, original := fixtures(t, t.TempDir())
@@ -207,6 +248,9 @@ import ("bytes"; "encoding/json"; "net/http")
 func legacyWindowsRequest(svixURL string) {
     body, _ := json.Marshal(map[string]any{"event_types": []string{"legacy"}})
     _, _ = http.NewRequest("POST", svixURL+"/api/v1/app/app_demo/msg/search", bytes.NewReader(body))
+}
+func requestByPath(svixURL, path string) {
+    _, _ = http.NewRequest("POST", svixURL+path, nil)
 }`)
 	runGit(t, eventCLI.Repo, "", "add", "legacy_windows.go")
 	runGit(t, eventCLI.Repo, "", "commit", "-qm", "Add Windows deployment fixture")
@@ -214,7 +258,8 @@ func legacyWindowsRequest(svixURL string) {
 	tested[eventCLI.Name] = branches[eventCLI.Name]
 	platform := runGate(t, config, compat, head, g)
 	builds := platform.Consumers[0].Builds
-	if platform.Ready || len(builds) != 2 || len(builds[0].Blockers) != 0 || !slices.Contains(builds[1].Blockers, "legacy_or_ambiguous_requests") {
+	if platform.Ready || len(builds) != 2 || len(builds[0].Blockers) != 0 || !slices.Contains(builds[1].Blockers, "legacy_or_ambiguous_requests") ||
+		!slices.Contains(builds[1].Blockers, "scan_incomplete") {
 		t.Fatalf("the configured Windows build must check its platform-specific code: %+v", platform)
 	}
 }
