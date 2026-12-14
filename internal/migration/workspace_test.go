@@ -1,0 +1,245 @@
+package migration
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"docreview/internal/review"
+)
+
+func TestWorkspaceBrowseLocal(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testWorkspaceBrowse(t, store, store)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	items, err := reopened.browse(t.Context(), browseQuery{provider: "example/api", number: 7, limit: 3})
+	if err != nil || len(items) != 2 {
+		t.Fatalf("reopened state: %+v %v", items, err)
+	}
+	var ready int
+	for _, item := range items {
+		ready += item.Jobs[Ready]
+	}
+	if ready != 1 {
+		t.Fatalf("reopened state lost the updated status: %+v", items)
+	}
+}
+
+func TestPostgresWorkspaceBrowse(t *testing.T) {
+	_, first, second := postgresTestStores(t)
+	testWorkspaceBrowse(t, first, second)
+}
+
+func testWorkspaceBrowse(t *testing.T, writer, reader StateStore) {
+	t.Helper()
+	pull, config := postgresFixture(7)
+	ids := []string{}
+	for _, head := range []string{strings.Repeat("a", 40), strings.Repeat("b", 40)} {
+		pull.Head = head
+		id, _, err := writer.enqueue(pull, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := writer.edit(ids[1], "client", func(job *Job) error {
+		job.transition(Ready, "")
+		job.Report = json.RawMessage(`{"internal_evidence_marker":true}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pull.Repository = "example/other"
+	if _, _, err := writer.enqueue(pull, config); err != nil {
+		t.Fatal(err)
+	}
+	pull.Repository, pull.Number = "example/api", 8
+	if _, _, err := writer.enqueue(pull, config); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewHandler(config, NewWorker(reader, review.Options{}, ""), "webhook", "reviewer")
+	path := "/workspace/migrations?provider=EXAMPLE%2FAPI&pr=7&limit=1"
+	if response := workspaceRequest(handler, "GET", path, "", false); response.Code != 401 {
+		t.Fatalf("unauthorized list: %d", response.Code)
+	}
+	archived := []migrationSummary{}
+	for i := range 2 {
+		response := workspaceRequest(handler, "GET", path, "", true)
+		var page struct {
+			Items []migrationSummary `json:"items"`
+			Next  string             `json:"next_cursor"`
+		}
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &page) != nil ||
+			len(page.Items) != 1 || strings.Contains(response.Body.String(), "internal_evidence_marker") {
+			t.Fatalf("page %d: %d %s", i, response.Code, response.Body.String())
+		}
+		archived = append(archived, page.Items[0])
+		if (i == 0) != (page.Next != "") {
+			t.Fatalf("incorrect cursor on page %d: %q", i, page.Next)
+		}
+		path += "&cursor=" + url.QueryEscape(page.Next)
+	}
+	if archived[0].ID == archived[1].ID || archived[0].Created.Before(archived[1].Created) ||
+		archived[0].Jobs[Ready]+archived[1].Jobs[Ready] != 1 {
+		t.Fatalf("incorrect stable order or counts: %+v", archived)
+	}
+	for _, query := range []string{"cursor=broken", "pr=0", "limit=101"} {
+		if response := workspaceRequest(handler, "GET", "/workspace/migrations?"+query, "", true); response.Code != 400 {
+			t.Fatalf("invalid query %q: %d", query, response.Code)
+		}
+	}
+}
+
+func TestWorkspaceIntakeAndEvidence(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	snapshot, config := postgresFixture(7)
+	const patch = "--- a/client.go\n+++ b/client.go\n"
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(patch)))
+	var calls atomic.Int32
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/repos/example/api/pulls/7" || r.Header.Get("Authorization") != "Bearer github-token" {
+			t.Errorf("incorrect GitHub lookup: %s", r.URL.Path)
+		}
+		sendJSON(w, 200, githubPull{State: "open", Base: githubRef{SHA: snapshot.Base}, Head: githubRef{SHA: snapshot.Head}})
+	}))
+	defer github.Close()
+	worker := NewWorker(store, review.Options{}, "github-token")
+	worker.github.endpoint = github.URL
+	handler := NewHandler(config, worker, "webhook", "reviewer")
+	for _, name := range []string{"/", "/console/app.js", "/console/app.css"} {
+		response := workspaceRequest(handler, "GET", name, "", false)
+		if response.Code != 200 || response.Header().Get("Content-Security-Policy") == "" {
+			t.Fatalf("console asset %q: %d", name, response.Code)
+		}
+	}
+	body := `{"repository":"EXAMPLE/API","number":7}`
+	for _, request := range []struct {
+		body string
+		auth bool
+		want int
+	}{
+		{body, false, 401},
+		{`{"repository":"unknown/api","number":7}`, true, 404},
+		{`{"repository":"example/api","number":7,"head":"unverified"}`, true, 400},
+		{body, true, 202},
+		{body, true, 200},
+	} {
+		response := workspaceRequest(handler, "POST", "/migrations", request.body, request.auth)
+		if response.Code != request.want {
+			t.Fatalf("intake: wanted %d, got %d %s", request.want, response.Code, response.Body.String())
+		}
+		if response.Code < 300 && response.Header().Get("Location") != "/migrations/"+snapshot.id() {
+			t.Fatalf("did not use GitHub snapshot: %s", response.Header().Get("Location"))
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("unexpected GitHub lookup count: %d", n)
+	}
+
+	if err := store.edit(snapshot.id(), "client", func(job *Job) error {
+		job.Revision, job.Tree, job.Patch, job.PatchSHA = snapshot.Head, snapshot.Base, patch, hash
+		job.Report = json.RawMessage(`{"findings":[]}`)
+		job.transition(Ready, "")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	route := "/migrations/" + snapshot.id() + "/evidence"
+	if response := workspaceRequest(handler, "GET", route, "", false); response.Code != 401 {
+		t.Fatalf("evidence without authorization: %d", response.Code)
+	}
+	response := workspaceRequest(handler, "GET", route, "", true)
+	if response.Code != 200 || response.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("evidence: %d %s", response.Code, response.Header())
+	}
+	archive, err := zip.NewReader(bytes.NewReader(response.Body.Bytes()), int64(response.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{}
+	for _, item := range archive.File {
+		file, err := item.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[item.Name], err = io.ReadAll(file)
+		file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var manifest evidenceManifest
+	if err := json.Unmarshal(files["manifest.json"], &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 3 || manifest.Version != 1 || manifest.Pull != snapshot || len(manifest.Jobs) != 1 {
+		t.Fatalf("unexpected archive: %+v", manifest)
+	}
+	job := manifest.Jobs[0]
+	if job.Patch == nil || job.Report == nil || len(job.Audit) < 2 || job.Patch.SHA256 != hash {
+		t.Fatalf("missing evidence: %+v", job)
+	}
+	for _, entry := range []*evidenceFile{job.Patch, job.Report} {
+		if data, ok := files[entry.Path]; !ok || fmt.Sprintf("%x", sha256.Sum256(data)) != entry.SHA256 {
+			t.Fatalf("archive checksum mismatch for %q", entry.Path)
+		}
+	}
+	if bytes.Contains(files["manifest.json"], []byte(config.Consumers[0].Hosts[0])) {
+		t.Fatal("manifest leaked target configuration")
+	}
+}
+
+func TestWorkspaceCursorBreaksTimestampTies(t *testing.T) {
+	ids := []string{strings.Repeat("c", 64), strings.Repeat("b", 64), strings.Repeat("a", 64)}
+	at := time.Now().UTC()
+	store := &Store{summaries: make(map[string]migrationSummary)}
+	for _, id := range ids {
+		store.summaries[id] = migrationSummary{ID: id, Created: at}
+		store.newest = append(store.newest, browseCursor{at, id})
+	}
+	cursor, err := decodeBrowseCursor((browseCursor{at: at, id: ids[0]}).encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.browse(t.Context(), browseQuery{before: cursor, limit: 1})
+	if err != nil || len(items) != 1 || items[0].ID != ids[1] {
+		t.Fatalf("timestamp tie handling: %+v %v", items, err)
+	}
+}
+
+func workspaceRequest(handler http.Handler, method, path, body string, authorized bool) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	if authorized {
+		request.Header.Set("Authorization", "Bearer reviewer")
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	return response
+}

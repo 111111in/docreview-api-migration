@@ -1,4 +1,4 @@
-param([string]$OutputRoot = '')
+param([string]$OutputRoot = '', [switch]$Interactive)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -47,8 +47,10 @@ function Start-ServiceProcess([string]$Run) {
 
 $previousSecret = $env:DOCREVIEW_WEBHOOK_SECRET
 $previousToken = $env:DOCREVIEW_REVIEW_TOKEN
+$previousGitHubToken = $env:DOCREVIEW_GITHUB_TOKEN
 $env:DOCREVIEW_WEBHOOK_SECRET = [Guid]::NewGuid().ToString('N')
 $env:DOCREVIEW_REVIEW_TOKEN = [Guid]::NewGuid().ToString('N')
+Remove-Item Env:DOCREVIEW_GITHUB_TOKEN -ErrorAction SilentlyContinue
 $review = @{ Authorization = "Bearer $($env:DOCREVIEW_REVIEW_TOKEN)" }
 $delivery = @{
     action = 'opened'
@@ -85,6 +87,13 @@ try {
     if ($client.status -ne 'awaiting_approval' -or $manual.status -ne 'manual_review' -or $docs.status -ne 'awaiting_approval') {
         throw "Unexpected migration results. See $trial"
     }
+    if ($Interactive) {
+        Write-Host "Workspace: $($service.URL)/#$($first.id)"
+        Write-Host "Demo reviewer token: $($env:DOCREVIEW_REVIEW_TOKEN)"
+        Write-Host "Open the workspace and inspect the patch for event-cli before approving it."
+        Read-Host 'Press Enter to close the demo service' | Out-Null
+        return
+    }
     foreach ($job in $result.jobs) {
         $report = Invoke-RestMethod ($service.URL + $job.report_url) -Headers $review
         Write-Utf8 (Join-Path $trial "$($job.name)-report.json") ($report | ConvertTo-Json -Depth 25)
@@ -107,4 +116,5 @@ try {
     if ($service -and !$service.Process.HasExited) { $service.Process.Kill(); $service.Process.WaitForExit() }
     $env:DOCREVIEW_WEBHOOK_SECRET = $previousSecret
     $env:DOCREVIEW_REVIEW_TOKEN = $previousToken
+    $env:DOCREVIEW_GITHUB_TOKEN = $previousGitHubToken
 }

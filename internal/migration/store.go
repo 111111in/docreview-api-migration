@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -96,6 +97,7 @@ type StateStore interface {
 	enqueue(Pull, Config) (string, bool, error)
 	get(string) (*Migration, error)
 	list(string) ([]string, error)
+	browse(context.Context, browseQuery) ([]migrationSummary, error)
 	edit(string, string, func(*Job) error) error
 	claim() (*Migration, *Job, error)
 	editClaimed(string, *Job, func(*Job) error) error
@@ -115,7 +117,8 @@ type Store struct {
 	dir             string
 	lock            *os.File
 	ids             []string
-	providers       map[string]string
+	newest          []browseCursor
+	summaries       map[string]migrationSummary
 	queue           []jobKey
 	retirements     map[string]time.Time
 	retirementRepos map[string]map[string]struct{}
@@ -137,7 +140,8 @@ func OpenStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("open migration state lock: %w", err)
 	}
 	store := &Store{dir: dir, lock: lock, retirements: make(map[string]time.Time),
-		providers: make(map[string]string), retirementRepos: make(map[string]map[string]struct{}), inFlight: make(map[string]uint64)}
+		summaries:       make(map[string]migrationSummary),
+		retirementRepos: make(map[string]map[string]struct{}), inFlight: make(map[string]uint64)}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		lock.Close()
@@ -152,7 +156,8 @@ func OpenStore(dir string) (*Store, error) {
 				return nil, err
 			}
 			store.ids = append(store.ids, id)
-			store.providers[id] = strings.ToLower(m.Pull.Repository)
+			store.summaries[id] = summarizeMigration(m)
+			store.newest = append(store.newest, browseCursor{m.Created, id})
 			store.indexRetirement(m)
 			for _, job := range m.Jobs {
 				switch job.Status {
@@ -162,6 +167,7 @@ func OpenStore(dir string) (*Store, error) {
 			}
 		}
 	}
+	slices.SortFunc(store.newest, newestFirst)
 	return store, nil
 }
 
@@ -201,6 +207,7 @@ func (s *Store) save(m *Migration) error {
 	if err := os.Rename(temp.Name(), filepath.Join(s.dir, m.ID+".json")); err != nil {
 		return err
 	}
+	s.summaries[m.ID] = summarizeMigration(m)
 	s.indexRetirement(m)
 	return nil
 }
@@ -217,7 +224,9 @@ func (s *Store) enqueue(p Pull, c Config) (string, bool, error) {
 		return "", false, err
 	}
 	s.ids = append(s.ids, id)
-	s.providers[id] = strings.ToLower(p.Repository)
+	key := browseCursor{m.Created, m.ID}
+	i, _ := slices.BinarySearchFunc(s.newest, key, newestFirst)
+	s.newest = slices.Insert(s.newest, i, key)
 	for _, job := range m.Jobs {
 		s.queue = append(s.queue, jobKey{id, job.Name})
 	}
@@ -250,7 +259,7 @@ func (s *Store) list(provider string) ([]string, error) {
 	key := strings.ToLower(provider)
 	ids := []string{}
 	for _, id := range s.ids {
-		if key == "" || s.providers[id] == key {
+		if key == "" || strings.EqualFold(s.summaries[id].Pull.Repository, key) {
 			ids = append(ids, id)
 		}
 	}

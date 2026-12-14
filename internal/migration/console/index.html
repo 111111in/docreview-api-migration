@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DocReview · API 迁移工作台</title>
+  <link rel="stylesheet" href="/console/app.css">
+  <script src="/console/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">↳</span><span>DocReview</span></div>
+    <span class="topbar-title">API 迁移工作台</span>
+    <div class="session" id="session" hidden>
+      <span class="connected"><span aria-hidden="true">●</span> 已连接</span>
+      <button type="button" class="button quiet" id="signout">退出</button>
+    </div>
+  </header>
+  <main>
+    <section class="login panel" id="login">
+      <h1>连接迁移服务</h1>
+      <p>用启动服务时设置的审核令牌访问工作台。</p>
+      <form id="login-form">
+        <label for="review-token">审核令牌</label>
+        <input id="review-token" type="password" required autocomplete="off" spellcheck="false">
+        <button class="button primary" type="submit">连接</button>
+      </form>
+      <p class="feedback error" id="login-error" role="alert" hidden></p>
+    </section>
+    <section class="workspace" id="workspace" hidden>
+      <div class="intro">
+        <div><h1>API 迁移</h1><p>查看上下游影响、审核修复补丁，跟踪旧字段退役。</p></div>
+        <div class="actions">
+          <button class="button" type="button" id="refresh">刷新</button>
+          <button class="button primary" type="button" id="open-intake">＋ 导入 PR</button>
+        </div>
+      </div>
+      <p class="feedback" id="feedback" role="status" hidden></p>
+      <div class="layout">
+        <aside class="panel inbox" aria-labelledby="inbox-title">
+          <h2 id="inbox-title">迁移记录</h2>
+          <form class="filters" id="filters">
+            <label for="provider">上游仓库</label>
+            <select id="provider"><option value="">所有上游仓库</option></select>
+            <label for="filter-pr">PR 编号</label>
+            <div class="filter-row">
+              <input id="filter-pr" type="number" min="1" step="1" placeholder="例如 42">
+              <button class="button" type="submit">筛选</button>
+            </div>
+          </form>
+          <div class="migration-list" id="migrations"></div>
+          <div class="pagination">
+            <button type="button" class="button quiet" id="previous">‹ 上一页</button>
+            <button type="button" class="button quiet" id="next">下一页 ›</button>
+          </div>
+        </aside>
+        <section class="panel detail" id="detail" aria-label="迁移详情"></section>
+      </div>
+    </section>
+  </main>
+  <dialog id="intake">
+    <form id="intake-form">
+      <h2>从 GitHub 导入 PR</h2>
+      <p>选择已登记的上游仓库并填写 PR 编号。服务会读取 GitHub 上当前的提交。</p>
+      <label for="intake-repo">上游仓库</label>
+      <select id="intake-repo" required></select>
+      <label for="intake-pr">PR 编号</label>
+      <input id="intake-pr" type="number" min="1" step="1" required>
+      <p class="feedback error" id="intake-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" class="button" id="close-intake">取消</button>
+        <button class="button primary" type="submit">加入迁移队列</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

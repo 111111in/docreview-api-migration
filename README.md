@@ -2,6 +2,18 @@
 
 DocReview 是一个 Go 编写的跨仓库 API 迁移 Agent。它从接口 PR 找到受影响的 Markdown 示例和 Go 调用方，为各仓库生成带证据的补丁，跟踪审核、草稿 PR 发布和旧字段退役的阻塞项。
 
+## 浏览器工作台
+
+在 Windows 项目目录运行下面的命令。脚本会准备一个上游和两个 Go 下游仓库，启动本地服务，并打印工作台地址和本次演示专用的审核令牌。终端按回车后关闭演示服务。
+
+~~~powershell
+.\examples\migration\demo.ps1 -Interactive
+~~~
+
+在浏览器打开地址并输入审核令牌。工作台可按上游仓库和 PR 编号查找迁移快照，查看契约变更和命中的代码位置，预览差异并批准对应补丁。动态请求会显示为待人工核对。已配置 GitHub 凭据的部署还可手动导入 PR、查看下游 CI 或启停退役复查。用 `serve` 部署时，打开监听地址的首页即可使用工作台，页面随 Go 二进制一起发布。
+
+每条迁移可下载 ZIP 证据包，其中的 `manifest.json` 记录上游提交、各任务的下游提交和审批历史，并标注报告及补丁的 SHA-256。已跟踪的迁移还包含最近的退役证据，方便离线核对。
+
 ## 迁移服务
 
 在 Windows 项目根目录运行下面的命令。需要 Go 1.25 或更新版本以及 Git。
@@ -27,7 +39,10 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 | HTTP 接口 | 用途 |
 | --- | --- |
 | `GET /migrations` | 列出迁移 ID，可用 `?provider=owner/repo` 按上游筛选 |
+| `POST /migrations` | 提交 `{"repository":"owner/repo","number":42}` 导入已登记的上游 PR。服务从 GitHub 读取当前提交，并与 Webhook 共用快照去重逻辑 |
+| `GET /workspace/migrations` | 按 `provider`、`pr` 查询摘要，按创建时间倒序。下一页传入响应中的 `next_cursor`，`limit` 默认 20，最多 100 |
 | `GET /migrations/{id}` | 查询各任务状态、固定提交、审计和产物链接 |
+| `GET /migrations/{id}/evidence` | 下载同一份迁移快照的报告、补丁、审核记录和退役证据 |
 | `GET /migrations/{id}/retirement` | 查看退役跟踪状态、最近证据和变化记录 |
 | `POST /migrations/{id}/retirement` | 开始跟踪、立即复查或恢复已暂停的跟踪 |
 | `DELETE /migrations/{id}/retirement` | 暂停跟踪，保留证据和变化记录 |

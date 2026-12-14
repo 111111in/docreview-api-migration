@@ -26,6 +26,9 @@ func NewRegistryHandler(registry Registry, worker *Worker, secret, reviewerToken
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
 	mux.HandleFunc("GET /migrations", h.reviewer(h.list))
+	mux.HandleFunc("POST /migrations", h.reviewer(h.intake))
+	mux.HandleFunc("GET /workspace/migrations", h.reviewer(h.browse))
+	mux.HandleFunc("GET /migrations/{id}/evidence", h.reviewer(h.exportEvidence))
 	mux.HandleFunc("GET /migrations/{id}", h.reviewer(h.get))
 	mux.HandleFunc("GET /migrations/{id}/retirement", h.reviewer(h.retirement))
 	mux.HandleFunc("POST /migrations/{id}/retirement", h.reviewer(h.scheduleRetirement))
@@ -35,6 +38,7 @@ func NewRegistryHandler(registry Registry, worker *Worker, secret, reviewerToken
 	mux.HandleFunc("GET /migrations/{id}/jobs/{job}/checks", h.reviewer(h.checks))
 	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/approve", h.reviewer(h.approve))
 	mux.HandleFunc("POST /migrations/{id}/jobs/{job}/retry", h.reviewer(h.retry))
+	registerConsole(mux)
 	return mux
 }
 
@@ -98,6 +102,10 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "PR number and full base/head SHAs are required", http.StatusBadRequest)
 		return
 	}
+	h.enqueue(w, p, config)
+}
+
+func (h handler) enqueue(w http.ResponseWriter, p Pull, config Config) {
 	id, created, err := h.worker.store.enqueue(p, config)
 	if err != nil {
 		fail(w, err)

@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS docreview_migrations (
 CREATE INDEX IF NOT EXISTS docreview_migrations_provider
     ON docreview_migrations (provider, created_at, id);
 
+CREATE INDEX IF NOT EXISTS docreview_migrations_created
+    ON docreview_migrations (created_at, id);
+
 -- An empty job name denotes a retirement evaluation.
 CREATE TABLE IF NOT EXISTS docreview_work (
     migration_id text NOT NULL REFERENCES docreview_migrations(id) ON DELETE CASCADE,
