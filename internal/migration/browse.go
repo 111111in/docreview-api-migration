@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 type migrationSummary struct {
@@ -69,6 +71,7 @@ type browseQuery struct {
 	number   int
 	before   browseCursor
 	limit    int
+	allowed  []string
 }
 
 func (s *Store) browse(ctx context.Context, query browseQuery) ([]migrationSummary, error) {
@@ -89,7 +92,8 @@ func (s *Store) browse(ctx context.Context, query browseQuery) ([]migrationSumma
 		}
 		item := s.summaries[key.id]
 		if query.provider != "" && !strings.EqualFold(item.Pull.Repository, query.provider) ||
-			query.number != 0 && query.number != item.Pull.Number {
+			query.number != 0 && query.number != item.Pull.Number ||
+			query.allowed != nil && !slices.Contains(query.allowed, strings.ToLower(item.Pull.Repository)) {
 			continue
 		}
 		items = append(items, item)
@@ -114,6 +118,7 @@ func (s *PostgresStore) browse(ctx context.Context, query browseQuery) ([]migrat
 			WHERE ($1 = '' OR provider = $1)
 				AND ($2::bigint = 0 OR (document #>> '{pull_request,number}')::bigint = $2)
 				AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
+				AND ($6::text[] IS NULL OR provider = ANY($6))
 			ORDER BY created_at DESC, id DESC
 			LIMIT $5
 		)
@@ -121,7 +126,7 @@ func (s *PostgresStore) browse(ctx context.Context, query browseQuery) ([]migrat
 			COALESCE(document #>> '{retirement,state}', ''),
 			jsonb_path_query_array(document, '$.jobs[*].status')
 		FROM page ORDER BY created_at DESC, id DESC`,
-		query.provider, query.number, before, query.before.id, query.limit)
+		query.provider, query.number, before, query.before.id, query.limit, pq.Array(query.allowed))
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +174,10 @@ func (h handler) browse(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	items, err := h.worker.store.browse(r.Context(), browseQuery{provider, number, cursor, limit + 1})
+	identity := caller(r)
+	items, err := h.worker.store.browse(r.Context(), browseQuery{
+		provider: provider, number: number, before: cursor, limit: limit + 1, allowed: identity.providers,
+	})
 	if err != nil {
 		fail(w, err)
 		return
@@ -182,7 +190,9 @@ func (h handler) browse(w http.ResponseWriter, r *http.Request) {
 	}
 	providers := make([]string, 0, len(h.registry))
 	for _, config := range h.registry {
-		providers = append(providers, config.Provider.GitHub)
+		if identity.permits(config.Provider.GitHub) {
+			providers = append(providers, config.Provider.GitHub)
+		}
 	}
 	slices.Sort(providers)
 	sendJSON(w, http.StatusOK, struct {
@@ -190,5 +200,7 @@ func (h handler) browse(w http.ResponseWriter, r *http.Request) {
 		Next        string             `json:"next_cursor,omitempty"`
 		Providers   []string           `json:"providers"`
 		GitHubReady bool               `json:"github_ready"`
-	}{items, next, providers, h.worker.github.token != ""})
+		CanWrite    bool               `json:"can_write"`
+		Identity    string             `json:"identity"`
+	}{items, next, providers, h.worker.github.token != "", identity.canWrite, identity.name})
 }

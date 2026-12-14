@@ -101,7 +101,10 @@ func (g *github) draftValidation(ctx context.Context, j *Job) (DraftValidation, 
 		return result, err
 	}
 	if !shaPattern.MatchString(first.Head.SHA) || first.Base.Ref != j.Target.Branch {
-		return result, fmt.Errorf("GitHub draft no longer matches its registered target")
+		return result, fmt.Errorf("GitHub draft no longer matches its registered target: %w", errConflict)
+	}
+	if err := g.verifyDraftHead(ctx, repo, first.Head.SHA, j); err != nil {
+		return result, err
 	}
 	checks, err := g.requiredChecks(ctx, repo, first.Head.SHA, j.Target.Checks)
 	if err != nil {
@@ -111,7 +114,8 @@ func (g *github) draftValidation(ctx context.Context, j *Job) (DraftValidation, 
 	if err := g.call(ctx, http.MethodGet, route, nil, &current); err != nil {
 		return result, err
 	}
-	if current.Head.SHA != first.Head.SHA || current.Base.Ref != first.Base.Ref {
+	if current.Head.SHA != first.Head.SHA || current.Base.Ref != first.Base.Ref ||
+		current.State != first.State || current.Merged != first.Merged || current.State == "closed" && !current.Merged {
 		return result, errConflict
 	}
 	return DraftValidation{URL: j.DraftURL, State: current.State, Draft: current.Draft, Merged: current.Merged,

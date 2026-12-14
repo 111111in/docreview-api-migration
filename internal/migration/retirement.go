@@ -41,6 +41,7 @@ type RetirementObservation struct {
 	State     RetirementState              `json:"state"`
 	Reason    string                       `json:"reason,omitempty"`
 	Consumers []RetirementConsumerEvidence `json:"consumers,omitempty"`
+	Actor     string                       `json:"actor,omitempty"`
 }
 
 type RetirementConsumerEvidence struct {
@@ -124,21 +125,32 @@ func (s *Store) indexRetirement(m *Migration) {
 	}
 }
 
-func (s *Store) scheduleRetirement(id string, enable bool, now time.Time) (*RetirementWatch, error) {
+func (s *Store) scheduleRetirement(id string, enable bool, now time.Time, actor ...string) (*RetirementWatch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, err := s.read(id)
 	if err != nil {
 		return nil, err
 	}
-	changed, err := setRetirement(m, enable, now)
+	if enable && (m.Retirement == nil || m.Retirement.NextCheck.IsZero()) {
+		count := 0
+		for tracked := range s.retirements {
+			if strings.EqualFold(s.summaries[tracked].Pull.Repository, m.Pull.Repository) {
+				count++
+			}
+		}
+		if count >= maxRetirements {
+			return nil, errAtCapacity
+		}
+	}
+	changed, err := setRetirement(m, enable, now, actor...)
 	if err != nil || !changed {
 		return m.Retirement, err
 	}
 	return m.Retirement, s.save(m)
 }
 
-func setRetirement(m *Migration, enable bool, now time.Time) (bool, error) {
+func setRetirement(m *Migration, enable bool, now time.Time, actor ...string) (bool, error) {
 	if enable {
 		if _, err := m.retirementConfig(); err != nil {
 			return false, err
@@ -164,6 +176,9 @@ func setRetirement(m *Migration, enable bool, now time.Time) (bool, error) {
 		w.observe(now, RetirementPending, "", nil)
 	} else {
 		w.observe(now, RetirementPaused, "", nil)
+	}
+	if len(actor) > 0 {
+		w.History[len(w.History)-1].Actor = actor[0]
 	}
 	return true, nil
 }

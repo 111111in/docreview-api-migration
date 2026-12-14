@@ -13,6 +13,7 @@ import (
 
 	"docreview/internal/impact"
 	"docreview/internal/review"
+	"docreview/internal/source"
 )
 
 type publisher interface {
@@ -145,6 +146,7 @@ func (w *Worker) process(ctx context.Context, m *Migration, j *Job) error {
 }
 
 func (w *Worker) analyze(ctx context.Context, m *Migration, j *Job) error {
+	ctx = source.WithScanBudget(ctx)
 	repo := m.Provider.Repo
 	if j.Revision == "" {
 		j.Revision = m.Pull.Head

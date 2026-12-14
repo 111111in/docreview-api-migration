@@ -13,9 +13,46 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
-const MaxFileBytes = 8 << 20
+const (
+	MaxFileBytes   = 8 << 20
+	maxScanBytes   = 64 << 20
+	maxTreeBytes   = 8 << 20
+	maxSourceFiles = 512
+)
+
+var errScanBudget = errors.New("repository scan budget exceeded")
+
+type scanBudgetKey struct{}
+
+type scanBudget struct {
+	files atomic.Int64
+	bytes atomic.Int64
+}
+
+// WithScanBudget shares the limits across snapshots belonging to one scan.
+func WithScanBudget(ctx context.Context) context.Context {
+	if ctx.Value(scanBudgetKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, scanBudgetKey{}, new(scanBudget))
+}
+
+func (b *scanBudget) open() error {
+	if b.files.Add(1) > maxSourceFiles || b.bytes.Load() >= maxScanBytes {
+		return errScanBudget
+	}
+	return nil
+}
+
+func (b *scanBudget) account(data []byte) error {
+	if b.bytes.Add(int64(len(data))) > maxScanBytes {
+		return errScanBudget
+	}
+	return nil
+}
 
 type Snapshot interface {
 	Read(name string) ([]byte, error)
@@ -42,19 +79,22 @@ func checkRoots(roots []string) error {
 func readLimited(reader io.Reader) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, MaxFileBytes+1))
 	if len(data) > MaxFileBytes {
-		return nil, fmt.Errorf("file exceeds %d bytes", MaxFileBytes)
+		return data, fmt.Errorf("file exceeds %d bytes", MaxFileBytes)
 	}
 	return data, err
 }
 
-type Directory struct{ root *os.Root }
+type Directory struct {
+	root   *os.Root
+	budget scanBudget
+}
 
 func OpenDirectory(name string) (*Directory, error) {
 	root, err := os.OpenRoot(name)
 	if err != nil {
 		return nil, err
 	}
-	return &Directory{root}, nil
+	return &Directory{root: root}, nil
 }
 
 func (d *Directory) Close() error { return d.root.Close() }
@@ -62,6 +102,9 @@ func (d *Directory) Close() error { return d.root.Close() }
 func (d *Directory) Read(name string) ([]byte, error) {
 	if !valid(name) {
 		return nil, fmt.Errorf("invalid path %q", name)
+	}
+	if err := d.budget.open(); err != nil {
+		return nil, err
 	}
 	info, err := d.root.Stat(name)
 	if err != nil {
@@ -75,7 +118,11 @@ func (d *Directory) Read(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
-	return readLimited(file)
+	data, err := readLimited(file)
+	if err := errors.Join(err, d.budget.account(data)); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (d *Directory) Markdown(roots []string) ([]string, error) {
@@ -91,6 +138,7 @@ func (d *Directory) files(roots []string, match func(string) bool) ([]string, er
 		return nil, err
 	}
 	var result []string
+	seen := make(map[string]bool)
 	for _, name := range roots {
 		err := fs.WalkDir(d.root.FS(), name, func(file string, entry fs.DirEntry, err error) error {
 			if err != nil {
@@ -102,8 +150,12 @@ func (d *Directory) files(roots []string, match func(string) bool) ([]string, er
 			if entry.IsDir() && file != name && path.Base(file) == ".git" {
 				return fs.SkipDir
 			}
-			if entry.Type().IsRegular() && match(file) {
+			if entry.Type().IsRegular() && match(file) && !seen[file] {
+				if len(result) == maxSourceFiles {
+					return errScanBudget
+				}
 				result = append(result, file)
+				seen[file] = true
 			}
 			return nil
 		})
@@ -122,7 +174,7 @@ type Git struct {
 }
 
 func OpenGit(ctx context.Context, repo, ref string) (*Git, error) {
-	git := &Git{ctx: ctx, repo: repo}
+	git := &Git{ctx: WithScanBudget(ctx), repo: repo}
 	data, err := git.command("rev-parse", "--verify", "--end-of-options", ref+"^{commit}").Output()
 	if err != nil {
 		return nil, fmt.Errorf("resolve Git ref %q: %w", ref, explain(err))
@@ -161,6 +213,10 @@ func (g *Git) Read(name string) ([]byte, error) {
 	if !valid(name) {
 		return nil, fmt.Errorf("invalid path %q", name)
 	}
+	budget := g.ctx.Value(scanBudgetKey{}).(*scanBudget)
+	if err := budget.open(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(g.ctx)
 	defer cancel()
 	reader := *g
@@ -176,6 +232,7 @@ func (g *Git) Read(name string) ([]byte, error) {
 		return nil, err
 	}
 	data, readErr := readLimited(stdout)
+	readErr = errors.Join(readErr, budget.account(data))
 	if readErr != nil {
 		cancel()
 	}
@@ -208,7 +265,28 @@ func (g *Git) files(roots []string, match func(string) bool) ([]string, error) {
 			args = append(args, name)
 		}
 	}
-	data, err := g.command(args...).Output()
+	ctx, cancel := context.WithCancel(g.ctx)
+	defer cancel()
+	reader := *g
+	reader.ctx = ctx
+	cmd := reader.command(args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(stdout, maxTreeBytes+1))
+	if err != nil || len(data) > maxTreeBytes {
+		cancel()
+		cmd.Wait()
+		if err == nil {
+			err = errScanBudget
+		}
+		return nil, err
+	}
+	err = cmd.Wait()
 	if err != nil {
 		return nil, fmt.Errorf("list Git tree: %w", explain(err))
 	}
@@ -216,6 +294,9 @@ func (g *Git) files(roots []string, match func(string) bool) ([]string, error) {
 	for entry := range strings.SplitSeq(string(data), "\x00") {
 		meta, name, _ := strings.Cut(entry, "\t")
 		if (strings.HasPrefix(meta, "100644 blob ") || strings.HasPrefix(meta, "100755 blob ")) && match(name) {
+			if len(result) == maxSourceFiles {
+				return nil, errScanBudget
+			}
 			result = append(result, name)
 		}
 	}

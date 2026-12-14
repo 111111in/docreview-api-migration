@@ -142,6 +142,8 @@ async function loadPage(stack = cursors, target = selected) {
   cursors = stack;
   setOptions($("provider"), page.providers, "所有上游仓库");
   setOptions($("intake-repo"), page.providers);
+  $("identity").textContent = page.identity + (page.can_write ? " · 审核员" : " · 只读");
+  $("open-intake").hidden = !page.can_write;
   $("open-intake").disabled = !page.github_ready;
   $("open-intake").title = page.github_ready ? "" : "手动导入需要配置 DOCREVIEW_GITHUB_TOKEN";
   $("previous").disabled = cursors.length <= 1;
@@ -249,7 +251,7 @@ function drawDetail(migration) {
 function drawRetirement(watch, band, controls, route, reload) {
   band.replaceChildren();
   controls.replaceChildren();
-  if (page.github_ready && watch?.state !== "superseded") {
+  if (page.can_write && page.github_ready && watch?.state !== "superseded") {
     const name = !watch ? "开始跟踪" : watch.state === "paused" ? "恢复跟踪" : "立即复查";
     controls.append(button(name, async () => {
       await api(route, { method: "POST" });
@@ -286,7 +288,7 @@ function drawRetirement(watch, band, controls, route, reload) {
     history.append(element("summary", "", "退役状态历史"));
     for (const event of [...watch.history].reverse()) {
       const row = element("div", "evidence-row");
-      row.append(status(event.state), element("p", "meta", [date(event.at), event.reason].filter(Boolean).join(" · ")));
+      row.append(status(event.state), element("p", "meta", [date(event.at), event.actor, event.reason].filter(Boolean).join(" · ")));
       history.append(row);
     }
     band.append(history);
@@ -322,7 +324,7 @@ function drawJob(id, job) {
     const patch = await api(job.patch_url, { format: "text" });
     const panel = element("div", "actions");
     panel.append(button("下载补丁", () => download(job.patch_url, job.name + ".patch", "text")));
-    if (job.status === "awaiting_approval") panel.append(button("批准此补丁", async () => {
+    if (page.can_write && job.status === "awaiting_approval") panel.append(button("批准此补丁", async () => {
       try {
         await api("/migrations/" + id + "/jobs/" + encodeURIComponent(job.name) + "/approve", {
           method: "POST", format: "none", body: { revision: job.revision, patch_sha256: job.patch_sha256 },
@@ -351,12 +353,12 @@ function drawJob(id, job) {
   })));
   if (job.audit?.length) actions.append(button("操作记录", inspect(async () => [...job.audit].reverse().map((audit) => {
     const row = element("div", "evidence-row");
-    row.append(status(audit.status), element("p", "meta", [date(audit.at), audit.note].filter(Boolean).join(" · ")));
+    row.append(status(audit.status), element("p", "meta", [date(audit.at), audit.actor, audit.note].filter(Boolean).join(" · ")));
     return row;
   }))));
   const draft = link("下游草稿 PR", job.draft_url);
   if (draft) actions.append(draft);
-  if (["analysis_failed", "publish_failed", "stale"].includes(job.status)) actions.append(button("重试任务", async () => {
+  if (page.can_write && ["analysis_failed", "publish_failed", "stale"].includes(job.status)) actions.append(button("重试任务", async () => {
     await api("/migrations/" + id + "/jobs/" + encodeURIComponent(job.name) + "/retry", { method: "POST", format: "none" });
     message($("feedback"), "任务已重新入队。");
     if (selected === id) await loadPage();

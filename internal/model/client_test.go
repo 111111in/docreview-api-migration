@@ -25,6 +25,19 @@ func completion(t *testing.T, reply message) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}
 }
 
+func TestModelEndpointMustStayOnLoopback(t *testing.T) {
+	for _, endpoint := range []string{"https://model.example.test/v1/chat/completions", "http://192.0.2.1/v1", "http://localhost.example.test/v1"} {
+		if _, err := New(endpoint, "model", ""); err == nil {
+			t.Fatalf("accepted non-loopback endpoint %s", endpoint)
+		}
+	}
+	for _, endpoint := range []string{"http://127.0.0.1:11434/v1", "https://localhost:11434/v1", "http://[::1]:11434/v1"} {
+		if _, err := New(endpoint, "model", ""); err != nil {
+			t.Fatalf("rejected loopback endpoint %s: %v", endpoint, err)
+		}
+	}
+}
+
 func TestModelToolDecisionMustBeGrounded(t *testing.T) {
 	for _, expression := range []struct {
 		name, key, quote string
@@ -35,7 +48,7 @@ func TestModelToolDecisionMustBeGrounded(t *testing.T) {
 		{"fabricated evidence", "POST /cards/commute", "Invented route", false},
 	} {
 		t.Run(expression.name, func(t *testing.T) {
-			client, err := New("https://model.example.test/v1/chat/completions", "fixture-model", "")
+			client, err := New("http://127.0.0.1:12345/v1/chat/completions", "fixture-model", "")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,7 +20,11 @@ func NewHandler(config Config, worker *Worker, secret, reviewerToken string) htt
 }
 
 func NewRegistryHandler(registry Registry, worker *Worker, secret, reviewerToken string) http.Handler {
-	h := handler{registry: registry, worker: worker, secret: []byte(secret), token: reviewerToken}
+	return NewAccessHandler(registry, worker, secret, LocalAccess(reviewerToken))
+}
+
+func NewAccessHandler(registry Registry, worker *Worker, secret string, access Access) http.Handler {
+	h := handler{registry: registry, worker: worker, secret: []byte(secret), access: access}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
@@ -46,7 +49,7 @@ type handler struct {
 	registry Registry
 	worker   *Worker
 	secret   []byte
-	token    string
+	access   Access
 }
 
 func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
@@ -102,11 +105,11 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "PR number and full base/head SHAs are required", http.StatusBadRequest)
 		return
 	}
-	h.enqueue(w, p, config)
+	h.enqueue(w, p, config, "github-webhook")
 }
 
-func (h handler) enqueue(w http.ResponseWriter, p Pull, config Config) {
-	id, created, err := h.worker.store.enqueue(p, config)
+func (h handler) enqueue(w http.ResponseWriter, p Pull, config Config, actor string) {
+	id, created, err := h.worker.store.enqueue(p, config, actor)
 	if err != nil {
 		fail(w, err)
 		return
@@ -120,20 +123,8 @@ func (h handler) enqueue(w http.ResponseWriter, p Pull, config Config) {
 	sendJSON(w, status, map[string]any{"id": id, "created": created})
 }
 
-func (h handler) reviewer(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || h.token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(h.token)) != 1 {
-			http.Error(w, "reviewer authorization required", http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		next(w, r)
-	}
-}
-
 func (h handler) list(w http.ResponseWriter, r *http.Request) {
-	items, err := h.worker.store.list(r.URL.Query().Get("provider"))
+	items, err := h.worker.store.list(r.URL.Query().Get("provider"), caller(r).providers...)
 	if err != nil {
 		fail(w, err)
 		return
@@ -142,7 +133,7 @@ func (h handler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
-	m, err := h.worker.store.get(r.PathValue("id"))
+	m, err := h.migration(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -156,6 +147,7 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		Report          string  `json:"report_url,omitempty"`
 		Patch           string  `json:"patch_url,omitempty"`
 		Draft           string  `json:"draft_url,omitempty"`
+		DraftRevision   string  `json:"draft_revision,omitempty"`
 		Checks          string  `json:"checks_url,omitempty"`
 		Attempts        int     `json:"analysis_attempts"`
 		PublishAttempts int     `json:"publish_attempts"`
@@ -165,7 +157,8 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 	jobs := make([]view, 0, len(m.Jobs))
 	for _, job := range m.Jobs {
 		v := view{Name: job.Name, Status: job.Status, Revision: job.Revision, PatchSHA: job.PatchSHA, PatchedTree: job.Tree,
-			Draft: job.DraftURL, Attempts: job.Attempts, PublishAttempts: job.PublishAttempts, Error: statusReason(job.Status), Audit: job.Audit}
+			Draft: job.DraftURL, DraftRevision: job.DraftRevision, Attempts: job.Attempts,
+			PublishAttempts: job.PublishAttempts, Error: statusReason(job.Status), Audit: job.Audit}
 		path := "/migrations/" + m.ID + "/jobs/" + job.Name
 		if len(job.Report) > 0 {
 			v.Report = path + "/report"
@@ -188,7 +181,7 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
-	m, err := h.worker.store.get(r.PathValue("id"))
+	m, err := h.migration(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -201,12 +194,16 @@ func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) scheduleRetirement(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.migration(r); err != nil {
+		fail(w, err)
+		return
+	}
 	enable := r.Method == http.MethodPost
 	if enable && h.worker.github.token == "" {
 		http.Error(w, "retirement tracking needs DOCREVIEW_GITHUB_TOKEN", http.StatusServiceUnavailable)
 		return
 	}
-	watch, err := h.worker.store.scheduleRetirement(r.PathValue("id"), enable, time.Now().UTC())
+	watch, err := h.worker.store.scheduleRetirement(r.PathValue("id"), enable, time.Now().UTC(), caller(r).name)
 	if errors.Is(err, errRetirementNotConfigured) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -239,7 +236,7 @@ func statusReason(status Status) string {
 }
 
 func (h handler) job(r *http.Request) (*Job, error) {
-	m, err := h.worker.store.get(r.PathValue("id"))
+	m, err := h.migration(r)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +301,10 @@ func (h handler) checks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) approve(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.migration(r); err != nil {
+		fail(w, err)
+		return
+	}
 	var request struct {
 		Revision string `json:"revision"`
 		PatchSHA string `json:"patch_sha256"`
@@ -331,6 +332,7 @@ func (h handler) approve(w http.ResponseWriter, r *http.Request) {
 				}
 				job.transition(PublishQueued, note)
 			}
+			job.Audit[len(job.Audit)-1].Actor = caller(r).name
 			return nil
 		default:
 			return errConflict
@@ -340,6 +342,10 @@ func (h handler) approve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) retry(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.migration(r); err != nil {
+		fail(w, err)
+		return
+	}
 	err := h.worker.store.edit(r.PathValue("id"), r.PathValue("job"), func(job *Job) error {
 		switch job.Status {
 		case Failed:
@@ -356,6 +362,7 @@ func (h handler) retry(w http.ResponseWriter, r *http.Request) {
 		default:
 			return errConflict
 		}
+		job.Audit[len(job.Audit)-1].Actor = caller(r).name
 		job.Error = ""
 		return nil
 	})
@@ -379,6 +386,9 @@ func fail(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errConflict):
 		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, errAtCapacity):
+		w.Header().Set("Retry-After", "3600")
+		http.Error(w, err.Error(), http.StatusTooManyRequests)
 	case errors.Is(err, errPublishUnavailable):
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	default:

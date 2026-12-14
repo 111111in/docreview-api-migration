@@ -36,6 +36,7 @@ func CheckRetirement(ctx context.Context, config Config, base, head, githubToken
 }
 
 func checkRetirement(ctx context.Context, config Config, base, head string, g *github) (*GateReport, error) {
+	ctx = source.WithScanBudget(ctx)
 	if err := config.validate(); err != nil {
 		return nil, err
 	}

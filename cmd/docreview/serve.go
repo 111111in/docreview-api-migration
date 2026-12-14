@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"docreview/internal/migration"
@@ -21,6 +22,10 @@ func serveMigrations(ctx context.Context, args []string) error {
 	statePath := flags.String("state", "out/migrations", "Persistent migration state directory")
 	storeKind := flags.String("store", "local", "Migration storage: local or postgres")
 	address := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
+	tlsCert := flags.String("tls-cert", "", "Server TLS certificate for direct HTTPS")
+	tlsKey := flags.String("tls-key", "", "Server TLS private key for direct HTTPS")
+	accessPath := flags.String("access", "", "JSON workspace identities and upstream repository permissions")
+	localReview := flags.Bool("local-review", false, "Enable one local demo identity on a loopback address")
 	mode := flags.String("mode", review.Links, "Provider documentation mode: rules, context, links, or model")
 	retirementInterval := flags.Duration("retirement-interval", time.Minute, "Reevaluation interval for tracked API retirements")
 	retirementWorkers := flags.Int("retirement-workers", 2, "Maximum concurrent retirement evaluations")
@@ -31,13 +36,41 @@ func serveMigrations(ctx context.Context, args []string) error {
 	if *configPath == "" || flags.NArg() != 0 {
 		return fmt.Errorf("serve requires -config FILE and accepts no positional arguments")
 	}
+	host, _, err := net.SplitHostPort(*address)
+	if err != nil {
+		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	loopback := ip != nil && ip.IsLoopback()
+	if (*tlsCert == "") != (*tlsKey == "") || !loopback && *tlsCert == "" {
+		return fmt.Errorf("non-loopback listeners require both -tls-cert and -tls-key")
+	}
 	secret, reviewer := os.Getenv("DOCREVIEW_WEBHOOK_SECRET"), os.Getenv("DOCREVIEW_REVIEW_TOKEN")
-	if secret == "" || reviewer == "" || secret == reviewer {
-		return fmt.Errorf("set different DOCREVIEW_WEBHOOK_SECRET and DOCREVIEW_REVIEW_TOKEN values")
+	if len(secret) < 32 {
+		return fmt.Errorf("set DOCREVIEW_WEBHOOK_SECRET to a random secret of at least 32 characters")
 	}
 	registry, err := migration.LoadRegistry(*configPath)
 	if err != nil {
 		return err
+	}
+	var access migration.Access
+	switch {
+	case *accessPath != "" && !*localReview:
+		access, err = migration.LoadAccess(*accessPath, registry)
+		if err != nil {
+			return err
+		}
+	case *accessPath == "" && *localReview:
+		if !loopback || len(reviewer) < 32 || reviewer == secret ||
+			os.Getenv("DOCREVIEW_GITHUB_TOKEN") != "" {
+			return fmt.Errorf("-local-review requires loopback, a distinct reviewer token of at least 32 characters, and no GitHub publishing token")
+		}
+		access = migration.LocalAccess(reviewer)
+	default:
+		return fmt.Errorf("serve requires either -access FILE or explicit -local-review")
+	}
+	if access.SharesToken(secret) {
+		return fmt.Errorf("webhook secret and workspace tokens must be different")
 	}
 	options, err := llm.options(*mode)
 	if err != nil {
@@ -73,14 +106,21 @@ func serveMigrations(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer listener.Close()
 	server := &http.Server{
-		Handler: migration.NewRegistryHandler(registry, worker, secret, reviewer), ReadHeaderTimeout: 5 * time.Second,
+		Handler: migration.NewAccessHandler(registry, worker, secret, access), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	httpDone, workerDone := make(chan error, 1), make(chan error, 1)
-	go func() { httpDone <- server.Serve(listener) }()
+	go func() {
+		if *tlsCert != "" {
+			httpDone <- server.ServeTLS(listener, *tlsCert, *tlsKey)
+			return
+		}
+		httpDone <- server.Serve(listener)
+	}()
 	go func() { workerDone <- worker.Run(ctx) }()
 	slog.Info("migration service listening", "address", listener.Addr(), "store", *storeKind)
 	var httpErr, workerErr error

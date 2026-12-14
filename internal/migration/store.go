@@ -50,6 +50,7 @@ type Audit struct {
 	Status Status    `json:"status"`
 	At     time.Time `json:"at"`
 	Note   string    `json:"note,omitempty"`
+	Actor  string    `json:"actor,omitempty"`
 }
 
 type Job struct {
@@ -64,6 +65,7 @@ type Job struct {
 	Tree            string          `json:"patched_tree,omitempty"`
 	Report          json.RawMessage `json:"report,omitempty"`
 	DraftURL        string          `json:"draft_url,omitempty"`
+	DraftRevision   string          `json:"draft_revision,omitempty"`
 	Audit           []Audit         `json:"audit"`
 	Target          *Consumer       `json:"target,omitempty"`
 	lease           string
@@ -94,15 +96,15 @@ var (
 // in both the local and shared deployment modes.
 type StateStore interface {
 	Close() error
-	enqueue(Pull, Config) (string, bool, error)
+	enqueue(Pull, Config, ...string) (string, bool, error)
 	get(string) (*Migration, error)
-	list(string) ([]string, error)
+	list(string, ...string) ([]string, error)
 	browse(context.Context, browseQuery) ([]migrationSummary, error)
 	edit(string, string, func(*Job) error) error
 	claim() (*Migration, *Job, error)
 	editClaimed(string, *Job, func(*Job) error) error
 	abandonJob(string, *Job) error
-	scheduleRetirement(string, bool, time.Time) (*RetirementWatch, error)
+	scheduleRetirement(string, bool, time.Time, ...string) (*RetirementWatch, error)
 	nextRetirement(time.Time) (*Migration, time.Time, error)
 	finishRetirement(*Migration, retirementResult, time.Time, time.Duration) error
 	abandonRetirement(*Migration) error
@@ -212,14 +214,17 @@ func (s *Store) save(m *Migration) error {
 	return nil
 }
 
-func (s *Store) enqueue(p Pull, c Config) (string, bool, error) {
+func (s *Store) enqueue(p Pull, c Config, actor ...string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := p.id()
 	if _, err := s.read(id); !errors.Is(err, errNotFound) {
 		return id, false, err
 	}
-	m := newMigration(p, c)
+	m := newMigration(p, c, actor...)
+	if err := s.checkAdmission(&m); err != nil {
+		return "", false, err
+	}
 	if err := s.save(&m); err != nil {
 		return "", false, err
 	}
@@ -233,7 +238,7 @@ func (s *Store) enqueue(p Pull, c Config) (string, bool, error) {
 	return id, true, nil
 }
 
-func newMigration(p Pull, c Config) Migration {
+func newMigration(p Pull, c Config, actor ...string) Migration {
 	m := Migration{ID: p.id(), Pull: p, Provider: c.Provider, Created: time.Now().UTC()}
 	if len(c.Provider.Docs) > 0 {
 		m.Jobs = append(m.Jobs, Job{Name: "provider-docs"})
@@ -243,6 +248,9 @@ func newMigration(p Pull, c Config) Migration {
 	}
 	for i := range m.Jobs {
 		m.Jobs[i].transition(Queued, "")
+		if len(actor) > 0 {
+			m.Jobs[i].Audit[0].Actor = actor[0]
+		}
 	}
 	return m
 }
@@ -253,13 +261,14 @@ func (s *Store) get(id string) (*Migration, error) {
 	return s.read(id)
 }
 
-func (s *Store) list(provider string) ([]string, error) {
+func (s *Store) list(provider string, allowed ...string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := strings.ToLower(provider)
 	ids := []string{}
 	for _, id := range s.ids {
-		if key == "" || strings.EqualFold(s.summaries[id].Pull.Repository, key) {
+		repo := strings.ToLower(s.summaries[id].Pull.Repository)
+		if (key == "" || repo == key) && (allowed == nil || slices.Contains(allowed, repo)) {
 			ids = append(ids, id)
 		}
 	}
@@ -288,6 +297,9 @@ func (s *Store) edit(id, name string, fn func(*Job) error) error {
 	before := job.Status
 	if err := fn(job); err != nil {
 		return err
+	}
+	if !jobScheduled(before) && jobScheduled(job.Status) && s.pendingJobs(m.Pull.Repository) >= maxPending {
+		return errAtCapacity
 	}
 	if err := s.save(m); err != nil {
 		return err

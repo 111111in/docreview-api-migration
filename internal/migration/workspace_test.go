@@ -110,6 +110,28 @@ func testWorkspaceBrowse(t *testing.T, writer, reader StateStore) {
 			t.Fatalf("invalid query %q: %d", query, response.Code)
 		}
 	}
+	scopeToken := strings.Repeat("s", 40)
+	registry := Registry{config.Provider.GitHub: config, "example/other": {Provider: Provider{GitHub: "example/other"}}}
+	access := Access{entries: []accessEntry{{principal: principal{name: "alice", providers: []string{"example/api"}},
+		hash: sha256.Sum256([]byte(scopeToken))}}}
+	scoped := NewAccessHandler(registry, NewWorker(reader, review.Options{}, ""), "webhook", access)
+	response := tokenRequest(scoped, "GET", "/workspace/migrations", "", scopeToken)
+	if response.Code != 200 || strings.Contains(response.Body.String(), "example/other") {
+		t.Fatalf("workspace exposes ungranted upstream: %d %s", response.Code, response.Body.String())
+	}
+	response = tokenRequest(scoped, "GET", "/migrations", "", scopeToken)
+	pull.Repository, pull.Number = "example/other", 7
+	if response.Code != 200 || strings.Contains(response.Body.String(), pull.id()) {
+		t.Fatalf("legacy list exposes ungranted upstream: %d %s", response.Code, response.Body.String())
+	}
+	for _, path := range []string{"/migrations/" + pull.id(), "/migrations/" + pull.id() + "/evidence"} {
+		if got := tokenRequest(scoped, "GET", path, "", scopeToken).Code; got != 404 {
+			t.Fatalf("identity read ungranted repository: %d", got)
+		}
+	}
+	if got := tokenRequest(scoped, "POST", "/migrations/"+ids[1]+"/jobs/client/approve", "{}", scopeToken).Code; got != 403 {
+		t.Fatalf("viewer was allowed to approve: %d", got)
+	}
 }
 
 func TestWorkspaceIntakeAndEvidence(t *testing.T) {
@@ -171,6 +193,15 @@ func TestWorkspaceIntakeAndEvidence(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	reviewer := strings.Repeat("r", 40)
+	scoped := NewAccessHandler(Registry{config.Provider.GitHub: config}, worker, "webhook", Access{
+		entries: []accessEntry{{principal: principal{name: "bob", canWrite: true, providers: []string{config.Provider.GitHub}},
+			hash: sha256.Sum256([]byte(reviewer))}},
+	})
+	approval := fmt.Sprintf(`{"revision":%q,"patch_sha256":%q}`, snapshot.Head, hash)
+	if got := tokenRequest(scoped, "POST", "/migrations/"+snapshot.id()+"/jobs/client/approve", approval, reviewer).Code; got != 202 {
+		t.Fatalf("scoped reviewer could not approve: %d", got)
+	}
 	route := "/migrations/" + snapshot.id() + "/evidence"
 	if response := workspaceRequest(handler, "GET", route, "", false); response.Code != 401 {
 		t.Fatalf("evidence without authorization: %d", response.Code)
@@ -203,7 +234,8 @@ func TestWorkspaceIntakeAndEvidence(t *testing.T) {
 		t.Fatalf("unexpected archive: %+v", manifest)
 	}
 	job := manifest.Jobs[0]
-	if job.Patch == nil || job.Report == nil || len(job.Audit) < 2 || job.Patch.SHA256 != hash {
+	if job.Patch == nil || job.Report == nil || len(job.Audit) < 2 || job.Patch.SHA256 != hash ||
+		job.Audit[len(job.Audit)-1].Actor != "bob" {
 		t.Fatalf("missing evidence: %+v", job)
 	}
 	for _, entry := range []*evidenceFile{job.Patch, job.Report} {
@@ -235,9 +267,17 @@ func TestWorkspaceCursorBreaksTimestampTies(t *testing.T) {
 }
 
 func workspaceRequest(handler http.Handler, method, path, body string, authorized bool) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	token := ""
 	if authorized {
-		request.Header.Set("Authorization", "Bearer reviewer")
+		token = "reviewer"
+	}
+	return tokenRequest(handler, method, path, body, token)
+}
+
+func tokenRequest(handler http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)

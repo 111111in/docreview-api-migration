@@ -12,14 +12,14 @@
     <div class="brand"><span class="brand-mark" aria-hidden="true">↳</span><span>DocReview</span></div>
     <span class="topbar-title">API 迁移工作台</span>
     <div class="session" id="session" hidden>
-      <span class="connected"><span aria-hidden="true">●</span> 已连接</span>
+      <span class="connected" id="identity"></span>
       <button type="button" class="button quiet" id="signout">退出</button>
     </div>
   </header>
   <main>
     <section class="login panel" id="login">
       <h1>连接迁移服务</h1>
-      <p>用启动服务时设置的审核令牌访问工作台。</p>
+      <p>输入你的工作台令牌以访问已授权的仓库。</p>
       <form id="login-form">
         <label for="review-token">审核令牌</label>
         <input id="review-token" type="password" required autocomplete="off" spellcheck="false">

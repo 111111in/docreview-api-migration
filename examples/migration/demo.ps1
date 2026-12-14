@@ -25,7 +25,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Reading PR head failed' }
 
 function Start-ServiceProcess([string]$Run) {
     $log = Join-Path $trial "service-$Run.log"
-    $arguments = @('serve', '-config', ('"' + $registry + '"'), '-state', ('"' + $state + '"'), '-listen', '127.0.0.1:0')
+    $arguments = @('serve', '-local-review', '-config', ('"' + $registry + '"'), '-state', ('"' + $state + '"'), '-listen', '127.0.0.1:0')
     $process = Start-Process -FilePath $binary -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardError $log
     try {
         $limit = [DateTime]::UtcNow.AddSeconds(15)

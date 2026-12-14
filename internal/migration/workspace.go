@@ -26,7 +26,7 @@ func (h handler) intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	config, registered := h.registry[strings.ToLower(strings.TrimSpace(input.Repository))]
-	if !registered {
+	if !registered || !caller(r).permits(config.Provider.GitHub) {
 		http.Error(w, "upstream repository is not registered", http.StatusNotFound)
 		return
 	}
@@ -50,7 +50,7 @@ func (h handler) intake(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GitHub did not return full PR revisions", http.StatusBadGateway)
 	default:
 		pull.Base, pull.Head = current.Base.SHA, current.Head.SHA
-		h.enqueue(w, pull, config)
+		h.enqueue(w, pull, config, caller(r).name)
 	}
 }
 
@@ -60,14 +60,15 @@ type evidenceFile struct {
 }
 
 type evidenceJob struct {
-	Name     string        `json:"name"`
-	Status   Status        `json:"status"`
-	Revision string        `json:"revision,omitempty"`
-	Tree     string        `json:"patched_tree,omitempty"`
-	Draft    string        `json:"draft_url,omitempty"`
-	Audit    []Audit       `json:"audit"`
-	Patch    *evidenceFile `json:"patch,omitempty"`
-	Report   *evidenceFile `json:"report,omitempty"`
+	Name          string        `json:"name"`
+	Status        Status        `json:"status"`
+	Revision      string        `json:"revision,omitempty"`
+	Tree          string        `json:"patched_tree,omitempty"`
+	Draft         string        `json:"draft_url,omitempty"`
+	DraftRevision string        `json:"draft_revision,omitempty"`
+	Audit         []Audit       `json:"audit"`
+	Patch         *evidenceFile `json:"patch,omitempty"`
+	Report        *evidenceFile `json:"report,omitempty"`
 }
 
 type evidenceManifest struct {
@@ -81,7 +82,7 @@ type evidenceManifest struct {
 }
 
 func (h handler) exportEvidence(w http.ResponseWriter, r *http.Request) {
-	m, err := h.worker.store.get(r.PathValue("id"))
+	m, err := h.migration(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -116,7 +117,8 @@ func writeEvidence(w io.Writer, m *Migration) (err error) {
 	manifest := evidenceManifest{Version: 1, ID: m.ID, Pull: m.Pull, Created: m.Created, Exported: time.Now().UTC(),
 		Jobs: make([]evidenceJob, 0, len(m.Jobs))}
 	for _, job := range m.Jobs {
-		evidence := evidenceJob{Name: job.Name, Status: job.Status, Revision: job.Revision, Tree: job.Tree, Draft: job.DraftURL, Audit: job.Audit}
+		evidence := evidenceJob{Name: job.Name, Status: job.Status, Revision: job.Revision, Tree: job.Tree,
+			Draft: job.DraftURL, DraftRevision: job.DraftRevision, Audit: job.Audit}
 		prefix := "jobs/" + job.Name + "/"
 		if len(job.Report) > 0 {
 			evidence.Report, err = write(prefix+"report.json", job.Report)

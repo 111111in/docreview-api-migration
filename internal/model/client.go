@@ -53,14 +53,34 @@ func New(endpoint, model, key string) (*Client, error) {
 		return nil, fmt.Errorf("invalid model endpoint")
 	}
 	ip := net.ParseIP(u.Hostname())
-	local := u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
-	if u.Scheme != "https" && !(u.Scheme == "http" && local) {
-		return nil, fmt.Errorf("model endpoint must use HTTPS or loopback HTTP")
+	local := strings.EqualFold(u.Hostname(), "localhost") || (ip != nil && ip.IsLoopback())
+	if !local || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, fmt.Errorf("model endpoint must use a local loopback address")
 	}
 	if strings.TrimSpace(model) == "" {
 		return nil, fmt.Errorf("model name is required")
 	}
-	client := &http.Client{Timeout: 25 * time.Second}
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{
+		IdleConnTimeout: 30 * time.Second,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if strings.EqualFold(host, "localhost") {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+				if err == nil {
+					return conn, nil
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort("::1", port))
+			}
+			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+				return nil, fmt.Errorf("model connection must remain on loopback")
+			}
+			return dialer.DialContext(ctx, network, address)
+		},
+	}}
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{endpoint, model, key, client}, nil
 }

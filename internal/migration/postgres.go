@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 //go:embed postgres_schema.sql
@@ -108,11 +108,12 @@ func saveMigration(ctx context.Context, tx *sql.Tx, m *Migration) error {
 	return err
 }
 
-func (s *PostgresStore) list(provider string) ([]string, error) {
+func (s *PostgresStore) list(provider string, allowed ...string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
 	defer cancel()
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM docreview_migrations
-		WHERE $1 = '' OR provider = $1 ORDER BY created_at, id`, strings.ToLower(provider))
+		WHERE ($1 = '' OR provider = $1) AND ($2::text[] IS NULL OR provider = ANY($2))
+		ORDER BY created_at, id`, strings.ToLower(provider), pq.Array(allowed))
 	if err != nil {
 		return nil, err
 	}
@@ -132,15 +133,25 @@ func migrationIDs(rows *sql.Rows) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func (s *PostgresStore) enqueue(p Pull, c Config) (string, bool, error) {
-	m := newMigration(p, c)
-	created, err := s.insert(&m)
+func (s *PostgresStore) enqueue(p Pull, c Config, actor ...string) (string, bool, error) {
+	m := newMigration(p, c, actor...)
+	created, err := s.insertMigration(&m, true)
 	return m.ID, created, err
 }
 
 func (s *PostgresStore) insert(m *Migration) (bool, error) {
+	return s.insertMigration(m, false)
+}
+
+func (s *PostgresStore) insertMigration(m *Migration, enforceAdmission bool) (bool, error) {
 	created := false
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if enforceAdmission {
+			duplicate, err := checkPostgresAdmission(ctx, tx, m)
+			if err != nil || duplicate {
+				return err
+			}
+		}
 		data, err := json.Marshal(m)
 		if err != nil {
 			return err
@@ -286,6 +297,14 @@ func (s *PostgresStore) editClaimed(id string, job *Job, fn func(*Job) error) er
 
 func (s *PostgresStore) editJob(id, name, token string, fn func(*Job) error) error {
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var provider string
+		if token == "" {
+			var err error
+			provider, err = lockMigrationProvider(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+		}
 		m, err := lockedMigration(ctx, tx, id)
 		if err != nil {
 			return err
@@ -306,6 +325,18 @@ func (s *PostgresStore) editJob(id, name, token string, fn func(*Job) error) err
 		before := j.Status
 		if err := fn(j); err != nil {
 			return err
+		}
+		if !jobScheduled(before) && jobScheduled(j.Status) {
+			if provider == "" {
+				return errConflict
+			}
+			pending, err := pendingPostgresJobs(ctx, tx, provider)
+			if err != nil {
+				return err
+			}
+			if pending >= maxPending {
+				return errAtCapacity
+			}
 		}
 		switch {
 		case jobQueued(j.Status) && j.Status != before:

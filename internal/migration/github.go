@@ -131,7 +131,7 @@ func (g *github) branchRevision(ctx context.Context, repo, branch string) (strin
 	return ref.Object.SHA, nil
 }
 
-func (g *github) findDraft(ctx context.Context, repo, owner, branch, base, marker string) (string, error) {
+func (g *github) findDraft(ctx context.Context, repo, owner, branch, base, marker string, job *Job) (string, error) {
 	query := url.Values{"state": {"all"}, "head": {owner + ":" + branch}, "per_page": {"100"}}
 	var existing []githubPull
 	if err := g.call(ctx, http.MethodGet, repo+"/pulls?"+query.Encode(), nil, &existing); err != nil {
@@ -139,6 +139,13 @@ func (g *github) findDraft(ctx context.Context, repo, owner, branch, base, marke
 	}
 	for _, pull := range existing {
 		if pull.Head.Ref == branch && pull.Base.Ref == base && pull.URL != "" && strings.Contains(pull.Body, marker) {
+			if pull.State == "closed" && !pull.Merged {
+				return "", fmt.Errorf("approved draft was closed without merging: %w", errConflict)
+			}
+			if err := g.verifyDraftHead(ctx, repo, pull.Head.SHA, job); err != nil {
+				return "", err
+			}
+			job.DraftRevision = pull.Head.SHA
 			return pull.URL, nil
 		}
 	}
@@ -146,6 +153,25 @@ func (g *github) findDraft(ctx context.Context, repo, owner, branch, base, marke
 		return "", fmt.Errorf("the migration branch already has an unrelated pull request")
 	}
 	return "", nil
+}
+
+func (g *github) verifyDraftHead(ctx context.Context, repo, head string, job *Job) error {
+	mismatch := fmt.Errorf("draft head no longer matches the approved tree and parent: %w", errConflict)
+	if !shaPattern.MatchString(head) || !shaPattern.MatchString(job.Tree) || !shaPattern.MatchString(job.Revision) ||
+		job.DraftRevision != "" && head != job.DraftRevision {
+		return mismatch
+	}
+	var commit struct {
+		Tree    githubRef
+		Parents []githubRef
+	}
+	if err := g.call(ctx, http.MethodGet, repo+"/git/commits/"+head, nil, &commit); err != nil {
+		return err
+	}
+	if commit.Tree.SHA != job.Tree || len(commit.Parents) != 1 || commit.Parents[0].SHA != job.Revision {
+		return mismatch
+	}
+	return nil
 }
 
 func (g *github) draft(ctx context.Context, m *Migration, j *Job) (string, error) {
@@ -158,7 +184,7 @@ func (g *github) draft(ctx context.Context, m *Migration, j *Job) (string, error
 	branch := "docreview/" + m.ID + "-" + j.Name + "-" + j.Revision[:12] + "-" + j.PatchSHA[:12]
 	marker := "<!-- docreview:" + m.ID + ":" + j.Name + ":" + j.Revision + ":" + j.PatchSHA + " -->"
 	base := j.Target.Branch
-	find := func() (string, error) { return g.findDraft(ctx, repo, owner, branch, base, marker) }
+	find := func() (string, error) { return g.findDraft(ctx, repo, owner, branch, base, marker, j) }
 	if existing, err := find(); err != nil || existing != "" {
 		return existing, err
 	}
@@ -197,6 +223,13 @@ func (g *github) draft(ctx context.Context, m *Migration, j *Job) (string, error
 	if result.URL == "" {
 		return "", fmt.Errorf("GitHub returned no draft URL")
 	}
+	if result.Head.Ref != branch || result.Base.Ref != base {
+		return "", fmt.Errorf("GitHub draft does not match the registered branches: %w", errConflict)
+	}
+	if err := g.verifyDraftHead(ctx, repo, result.Head.SHA, j); err != nil {
+		return "", err
+	}
+	j.DraftRevision = result.Head.SHA
 	return result.URL, nil
 }
 

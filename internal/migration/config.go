@@ -142,6 +142,9 @@ func (c Config) validate() error {
 	if !validSlug(c.Provider.GitHub) || c.Provider.Repo == "" || c.Provider.Spec == "" || len(c.Consumers) == 0 {
 		return fmt.Errorf("provider github, repo, and spec plus at least one consumer are required")
 	}
+	if len(c.Consumers) > 32 {
+		return fmt.Errorf("at most 32 consumers can be registered per upstream")
+	}
 	names := map[string]bool{"provider-docs": true}
 	targets := make(map[string]bool)
 	for _, target := range c.Consumers {

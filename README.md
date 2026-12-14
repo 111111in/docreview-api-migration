@@ -16,7 +16,7 @@ DocReview 是一个 Go 编写的跨仓库 API 迁移 Agent。它从接口 PR 找
 
 ## 迁移服务
 
-在 Windows 项目根目录运行下面的命令。需要 Go 1.25 或更新版本以及 Git。
+在 Windows 项目根目录运行下面的命令。需要 Go 1.27.5 或更新的已修补版本以及 Git。
 
 ~~~powershell
 .\examples\migration\demo.ps1
@@ -33,8 +33,30 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 ### 接入 GitHub
 
 1. 将服务端和下游完整克隆到服务机器，参考 [仓库配置](examples/migration/registry.example.json) 填写仓库、分支、契约路径和扫描范围。开启 `fetch` 后，服务从登记的 GitHub 仓库获取提交。私有仓库需要配置 Git 的非交互式读取凭据。
-2. 设置不同的 `DOCREVIEW_WEBHOOK_SECRET` 和 `DOCREVIEW_REVIEW_TOKEN`。发布草稿需设置 `DOCREVIEW_GITHUB_TOKEN`，令牌需能读取上游 PR，并在登记的下游写入 Contents 和 Pull requests。将 `POST /webhooks/github` 通过 HTTPS 提供给 GitHub，选择 JSON 和 Pull requests 事件，使用同一个 Webhook 密钥。[GitHub Webhook 验签](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) · [创建草稿 PR 的接口与权限](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
-3. 运行 `go run ./cmd/docreview serve -config path/to/registry.json -state out/migrations`。默认监听 `127.0.0.1:8080`。文档审查默认沿 Markdown 链接追踪，可通过 `-mode model` 和下文的模型参数处理歧义。
+2. 为 `DOCREVIEW_WEBHOOK_SECRET` 生成至少 32 个字符的随机密钥。发布草稿需设置 `DOCREVIEW_GITHUB_TOKEN`，令牌需能读取上游 PR，并在登记的下游写入 Contents 和 Pull requests。将 `POST /webhooks/github` 通过 HTTPS 提供给 GitHub，选择 JSON 和 Pull requests 事件，使用同一个 Webhook 密钥。远程访问工作台时，同样通过 HTTPS 反向代理访问服务。[GitHub Webhook 验签](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) · [创建草稿 PR 的接口与权限](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+3. 生成下面的权限文件，填写已注册的上游仓库。运行 `go run ./cmd/docreview serve -config path/to/registry.json -access out/access.json -state out/migrations`。默认监听 `127.0.0.1:8080`。
+
+权限文件只保存随机令牌的 SHA-256。每个用户使用独立令牌，`providers` 授权一个或多个上游及这些迁移所关联的下游证据。`viewer` 可以查看证据，`reviewer` 还可以导入、审批、重试和控制退役跟踪。多实例使用同一份权限文件。修改授权后重启服务。直接监听非环回地址时，须提供 `-tls-cert` 和 `-tls-key`。
+
+~~~powershell
+New-Item -ItemType Directory -Path out -Force | Out-Null
+$tokenBytes = New-Object byte[] 32
+$random = [Security.Cryptography.RandomNumberGenerator]::Create()
+try { $random.GetBytes($tokenBytes) } finally { $random.Dispose() }
+$reviewToken = [BitConverter]::ToString($tokenBytes).Replace('-', '').ToLowerInvariant()
+$digest = [Security.Cryptography.SHA256]::Create()
+try { $hash = $digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($reviewToken)) } finally { $digest.Dispose() }
+$entry = @{
+    name = 'alice'
+    role = 'reviewer'
+    providers = @('owner/repo')
+    token_sha256 = [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+}
+$json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
+[IO.File]::WriteAllText((Join-Path (Get-Location) 'out/access.json'), $json, [Text.UTF8Encoding]::new($false))
+~~~
+
+将 `$reviewToken` 安全交给对应用户。离线演示脚本使用 `-local-review`，默认只在环回地址运行，并使用单独生成的临时令牌。该模式无法配置 GitHub 发布令牌。
 
 | HTTP 接口 | 用途 |
 | --- | --- |
@@ -48,13 +70,15 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 | `DELETE /migrations/{id}/retirement` | 暂停跟踪，保留证据和变化记录 |
 | `GET /migrations/{id}/jobs/{job}/report` | 查看字段变更、文件位置、证据与模型追踪 |
 | `GET /migrations/{id}/jobs/{job}/patch` | 下载可审阅补丁 |
-| `GET /migrations/{id}/jobs/{job}/checks` | 查看下游草稿当前提交的必需 CI 检查 |
+| `GET /migrations/{id}/jobs/{job}/checks` | 核验草稿与获批补丁的提交和代码树，再读取该提交的必需 CI |
 | `POST /migrations/{id}/jobs/{job}/approve` | 提交包含 `revision` 和 `patch_sha256` 的 JSON，批准看到的补丁 |
 | `POST /migrations/{id}/jobs/{job}/retry` | 重试单个失败任务。下游分支更新后重新分析并审批 |
 
-以上接口均使用 `Authorization: Bearer <DOCREVIEW_REVIEW_TOKEN>`。本地任务审批后记录为 `approved`。设置了 GitHub 下游的任务，审批后会创建草稿并记录链接。发布时检查上游 PR 和下游目标分支，找回由该次审批产生的已有草稿。人工审核任务可能带有部分补丁，供维护者下载参考。
+以上接口均使用 `Authorization: Bearer <工作台令牌>`。审批会记录身份、下游基准和补丁 SHA-256。发布或恢复草稿时核对获批代码树及其父提交，并记录经验证的草稿提交。若草稿后来被改动，检查返回冲突，需重新审核对应迁移。人工审核任务可能带有部分补丁，供维护者下载参考。
 
 迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
+
+每个上游每小时最多接收 60 个新快照，最多有 64 个已排队或执行中的分析及发布任务，以及 16 个持续跟踪的退役任务。已存在的快照仍可读取，超额新任务返回 HTTP 429。每次分析最多读取 512 个文件与 64 MiB 源码，单文件上限为 8 MiB。Git 文件清单也有 8 MiB 上限。超预算的分析会失败，缩小登记的扫描范围后再重试。
 
 ### 使用 PostgreSQL 运行多个实例
 
@@ -63,8 +87,8 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 在两个终端里分别运行下面的命令。第一条监听 8080，第二条监听 8081。
 
 ~~~powershell
-go run ./cmd/docreview serve -config registry.json -store postgres -listen 127.0.0.1:8080
-go run ./cmd/docreview serve -config registry.json -store postgres -listen 127.0.0.1:8081
+go run ./cmd/docreview serve -config registry.json -access out/access.json -store postgres -listen 127.0.0.1:8080
+go run ./cmd/docreview serve -config registry.json -access out/access.json -store postgres -listen 127.0.0.1:8081
 ~~~
 
 每条任务领取后持有四分钟租约，执行超时为三分钟。正常退出会释放租约，异常退出后其他实例会接管已过期的任务。结果写入需验证当前租约，退役复查还会验证当前跟踪版本。审批、补丁和审计记录与任务状态一起提交。发布重试沿用现有的确定性分支命名，优先找回已创建的草稿。
@@ -77,7 +101,7 @@ PostgreSQL 集成测试使用独立测试库。将 `DOCREVIEW_TEST_POSTGRES_DSN`
 
 分阶段迁移时，先发布同时接受旧键和新键的 API，再为旧键加上显式替代字段标注。示例中的 `event_types` 标注了 `x-docreview-replaced-by: eventTypes`。删除旧键的 PR 可以触发迁移补丁，同时等待所有已登记的下游迁完。自动改名要求两键在兼容版本里共存，且声明的字段结构在退役前后相同。[兼容契约示例](examples/migration/openapi-compatible.yaml)
 
-在每个下游配置 `github`、`branch` 和 `required_checks`。检查使用 GitHub 上的任务名和 App slug。例如 `{"name":"consumer-contract","app":"github-actions"}`。下游测试应验证迁移前后的业务行为，并在草稿 PR 和目标分支上都运行。草稿的 `/checks` 会读取其当前提交，退役门禁使用下游目标分支的当前提交。
+在每个下游配置 `github`、`branch` 和 `required_checks`。检查使用 GitHub 上的任务名和 App slug。例如 `{"name":"consumer-contract","app":"github-actions"}`。下游测试应验证迁移前后的业务行为，并在草稿 PR 和目标分支上都运行。草稿的 `/checks` 只认获批的提交，退役门禁使用下游目标分支的当前提交。
 
 ~~~powershell
 go build -o dist/docreview.exe ./cmd/docreview
@@ -95,7 +119,7 @@ go build -o dist/docreview.exe ./cmd/docreview
 对于已登记的上游 PR，审核员可以开启持续跟踪。服务会定期读取每个下游的当前提交和 CI，并更新退役状态。服务重启后会恢复未暂停的跟踪。默认每分钟复查一次，可通过 `serve -retirement-interval 30s` 调整。开启时需要 `DOCREVIEW_GITHUB_TOKEN`，并且每个登记下游都需要 GitHub 分支与必需检查配置。
 
 ~~~powershell
-$headers = @{ Authorization = "Bearer $env:DOCREVIEW_REVIEW_TOKEN" }
+$headers = @{ Authorization = "Bearer $reviewToken" }
 $watch = "http://127.0.0.1:8080/migrations/$migrationId/retirement"
 Invoke-RestMethod $watch -Method Post -Headers $headers
 Invoke-RestMethod $watch -Headers $headers
@@ -108,7 +132,7 @@ Invoke-RestMethod $watch -Headers $headers
 `serve` 支持在一份注册表里用 `services` 配置多个上游。每个上游独立登记契约、下游仓库、Go 扫描范围和必需检查。共享下游可以在不同服务中配置不同的扫描范围。单上游仍可用原有 `provider` 和 `consumers` 格式。[多上游配置示例](examples/migration/registry.multi.example.json)
 
 ~~~powershell
-go run ./cmd/docreview serve -config registry.json -retirement-workers 2
+go run ./cmd/docreview serve -config registry.json -access out/access.json -retirement-workers 2
 ~~~
 
 上游的 Pull requests 与下游的 Pushes、Check runs 事件都发到 `POST /webhooks/github` 并使用同一个验签密钥。推送按登记的仓库和分支路由，CI 完成事件还会匹配任务名与 App。服务只加速已开启的退役跟踪，并合并待执行的复查。每条迁移持久化最近 64 个事件标识，重启后也能识别这些重复事件。复查时仍重新读取目标分支和对应提交的 CI。事件缺失时，定期复查继续运行。[GitHub Webhook 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
@@ -117,7 +141,7 @@ go run ./cmd/docreview serve -config registry.json -retirement-workers 2
 
 ## 跨仓库迁移演示
 
-在 Windows 上从项目根目录运行这条命令。需要 Go 1.25 或更新版本以及 Git。
+在 Windows 上从项目根目录运行这条命令。需要 Go 1.27.5 或更新的已修补版本以及 Git。
 
 ~~~powershell
 .\examples\impact\demo.ps1
@@ -139,7 +163,7 @@ go run ./cmd/docreview impact -config examples/impact/impact.json -out out/impac
 
 ## 三分钟演示
 
-需要 Go 1.25 或更新版本。分析目录快照可离线运行。Git PR 分析另需 Git。
+需要 Go 1.27.5 或更新的已修补版本。分析目录快照可离线运行。Git PR 分析另需 Git。
 
 ~~~powershell
 go run ./cmd/docreview analyze -base-dir examples/demo/base -head-dir examples/demo/head -out out/demo
@@ -190,7 +214,7 @@ Markdown 请求提取 → 接口关联 → 双版本契约检查
 go run ./cmd/docreview replay -mode links,model -llm-budget 4 -out out/model
 ~~~
 
-默认演示与 PR 工作流使用 `links`。在运行中的 Ollama 上，可以传 `-llm-url http://127.0.0.1:11434/v1/chat/completions -llm-model qwen2.5:7b`，将模型名和端口换成实际值。已有模拟响应测试和一次真实 Qwen2.5 7B 工具调用评测。 [Ollama Chat Completions 兼容接口](https://docs.ollama.com/api/openai-compatibility)
+默认演示与 PR 工作流使用 `links`。模型模式会将文档片段交给同一主机上受信任的模型服务，连接限于环回地址，并禁用 HTTP 代理和重定向。用本地 Ollama 时，可传 `-llm-url http://127.0.0.1:11434/v1/chat/completions -llm-model qwen2.5:7b`。已有模拟响应测试和一次真实 Qwen2.5 7B 工具调用评测。[Ollama Chat Completions 兼容接口](https://docs.ollama.com/api/openai-compatibility)
 
 ## 评测与复盘
 

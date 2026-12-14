@@ -132,22 +132,26 @@ func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 	}
 }
 
-func TestDraftChecksFollowCurrentHead(t *testing.T) {
+func TestDraftChecksRequireApprovedHead(t *testing.T) {
 	old, newHead := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	head, tested := old, old
+	parent, tree := strings.Repeat("c", 40), strings.Repeat("d", 40)
+	head, tested := old, ""
 	var moveDuringLookup bool
 	job := &Job{Target: &Consumer{GitHub: "demo/client", Branch: "main",
 		Checks: []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}},
-		DraftURL: "https://github.com/demo/client/pull/17"}
+		DraftURL: "https://github.com/demo/client/pull/17", Revision: parent, Tree: tree, DraftRevision: old}
 	g := newGitHub("test")
 	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/pulls/17") {
 			return jsonResponse(t, githubPull{State: "open", Draft: true, Head: githubRef{SHA: head}, Base: githubRef{Ref: "main"}}), nil
 		}
+		if r.URL.Path == "/repos/demo/client/git/commits/"+head {
+			return jsonResponse(t, map[string]any{"tree": githubRef{SHA: tree}, "parents": []githubRef{{SHA: parent}}}), nil
+		}
 		if r.URL.Path == "/repos/demo/client/commits/"+head+"/check-runs" {
 			response := checkResponse(t, head, tested)
 			if moveDuringLookup {
-				head = old
+				head = newHead
 			}
 			return response, nil
 		}
@@ -160,11 +164,15 @@ func TestDraftChecksFollowCurrentHead(t *testing.T) {
 			t.Fatalf("draft status: %+v %v", evidence, err)
 		}
 	}
+	check(old, false)
+	tested = old
 	check(old, true)
 	head = newHead
-	check(newHead, false)
 	tested = newHead
-	check(newHead, true)
+	if _, err := g.draftValidation(t.Context(), job); !errors.Is(err, errConflict) {
+		t.Fatalf("unapproved green draft must not pass: %v", err)
+	}
+	head = old
 	moveDuringLookup = true
 	if _, err := g.draftValidation(t.Context(), job); !errors.Is(err, errConflict) {
 		t.Fatalf("draft movement should return conflict: %v", err)
