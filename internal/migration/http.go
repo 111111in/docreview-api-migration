@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -28,7 +30,9 @@ func NewAccessHandler(registry Registry, worker *Worker, secret string, access A
 }
 
 func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, access Access) http.Handler {
-	h := handler{registry: registry, worker: worker, keys: keys, access: access}
+	h := handler{registry: registry, worker: worker, keys: keys, access: access,
+		webhookBudget: &requestBudget{concurrent: 8, perMinute: 120},
+		exportBudget:  &requestBudget{concurrent: 2, perMinute: 20, perActor: 6}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
@@ -50,19 +54,77 @@ func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, acces
 }
 
 type handler struct {
-	registry Registry
-	worker   *Worker
-	keys     WebhookKeys
-	access   Access
+	registry      Registry
+	worker        *Worker
+	keys          WebhookKeys
+	access        Access
+	webhookBudget *requestBudget
+	exportBudget  *requestBudget
+}
+
+type requestBudget struct {
+	mu         sync.Mutex
+	concurrent int
+	perMinute  int
+	perActor   int
+	active     int
+	window     time.Time
+	total      int
+	actors     map[string]int
+}
+
+func (b *requestBudget) acquire(w http.ResponseWriter, actor string, now time.Time) bool {
+	b.mu.Lock()
+	if !now.Before(b.window.Add(time.Minute)) {
+		b.window, b.total = now, 0
+		clear(b.actors)
+	}
+	retry := 0
+	switch {
+	case b.total >= b.perMinute || b.perActor > 0 && b.actors[actor] >= b.perActor:
+		retry = int((b.window.Add(time.Minute).Sub(now) + time.Second - 1) / time.Second)
+	case b.active >= b.concurrent:
+		retry = 1
+	default:
+		b.active++
+		b.total++
+		if b.perActor > 0 {
+			if b.actors == nil {
+				b.actors = make(map[string]int)
+			}
+			b.actors[actor]++
+		}
+	}
+	b.mu.Unlock()
+	if retry == 0 {
+		return true
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retry))
+	http.Error(w, "request budget exhausted", http.StatusTooManyRequests)
+	return false
+}
+
+func (b *requestBudget) release() {
+	b.mu.Lock()
+	b.active--
+	b.mu.Unlock()
 }
 
 func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 	prefix, signature, _ := strings.Cut(r.Header.Get("X-Hub-Signature-256"), "=")
-	received, err := hex.DecodeString(signature)
-	if prefix != "sha256" || err != nil || len(received) != sha256.Size {
+	var received [sha256.Size]byte
+	if prefix != "sha256" || len(signature) != hex.EncodedLen(len(received)) {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
 		return
 	}
+	if _, err := hex.Decode(received[:], []byte(signature)); err != nil {
+		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
+		return
+	}
+	if !h.webhookBudget.acquire(w, "", time.Now()) {
+		return
+	}
+	defer h.webhookBudget.release()
 	const maxBody = 2 << 20
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
@@ -86,7 +148,7 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 	secret := h.keys.secret(envelope.Repository.FullName)
 	mac := hmac.New(sha256.New, secret)
 	mac.Write(body)
-	if len(secret) == 0 || !hmac.Equal(mac.Sum(nil), received) {
+	if len(secret) == 0 || !hmac.Equal(mac.Sum(nil), received[:]) {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
 		return
 	}

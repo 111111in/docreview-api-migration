@@ -21,6 +21,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	configPath := flags.String("config", "", "JSON provider and consumer registry")
 	statePath := flags.String("state", "out/migrations", "Persistent migration state directory")
 	storeKind := flags.String("store", "local", "Migration storage: local or postgres")
+	allowLocalPostgres := flags.Bool("allow-local-postgres", false, "Allow local-only PostgreSQL connections without mandatory certificate verification")
 	address := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	tlsCert := flags.String("tls-cert", "", "Server TLS certificate for direct HTTPS")
 	tlsKey := flags.String("tls-key", "", "Server TLS private key for direct HTTPS")
@@ -92,7 +93,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 	case "local":
 		store, err = migration.OpenStore(*statePath)
 	case "postgres":
-		store, err = openPostgres(ctx)
+		store, err = openPostgres(ctx, *allowLocalPostgres)
 	default:
 		return fmt.Errorf("unknown migration store %q", *storeKind)
 	}

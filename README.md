@@ -89,7 +89,9 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 
 修改注册表后，先停掉所有使用旧注册表的实例，再用新配置启动。执行、审批、重试、下载产物、查看草稿 CI 和退役复查都会核对当前注册策略。策略变更后，旧迁移保留状态和审核记录；重新导入同一个 PR 会按新策略创建独立快照并重新审批。撤掉 GitHub 凭据的仓库权限可同时阻断仍在运行的旧实例向该仓库写入。
 
-控制台发起的 GitHub 查询按每个服务实例限制为每个身份每分钟 30 次远端请求、全实例每分钟 120 次，最多同时执行 4 次远端请求。超额返回 HTTP 429。检查结果按仓库、提交和检查策略缓存 15 秒，并合并相同的并发查询。显示绿灯前仍会实时核验草稿和目标分支。
+控制台发起的 GitHub 查询按每个服务实例限制为每个身份每分钟 30 次远端请求、全实例每分钟 120 次，最多同时执行 4 次远端请求。超额返回 HTTP 429。相同的并发查询共享一次 GitHub 请求，查询结束后立即释放结果。下一次查询会重新读取 GitHub 上的检查，并核验草稿和目标分支。
+
+每个实例在读取 Webhook 请求体之前检查预算，最多同时处理 8 次投递，每分钟接收 120 次进入处理流程的投递，单个请求体上限为 2 MiB。证据包每个实例最多同时导出 2 次，每分钟共 20 次，每个身份每分钟 6 次。触发请求预算时返回 HTTP 429 和 `Retry-After`，ZIP 内容解压后超过 32 MiB 时返回 HTTP 413。
 
 迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
 
@@ -101,7 +103,9 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 
 ### 使用 PostgreSQL 运行多个实例
 
-先设置环境变量 `DOCREVIEW_POSTGRES_DSN`，指向各实例共同使用的数据库。首次启动会创建所需表和索引。同一实例仍按原来的方式设置 GitHub、Webhook 和审核凭据。各实例应使用同一份注册表，并能在相同的绝对路径读写登记的 Git 镜像。
+先设置环境变量 `DOCREVIEW_POSTGRES_DSN`，指向各实例共同使用的数据库。默认按 `sslmode=verify-full` 校验服务端证书和主机名。使用私有 CA 时，在 DSN 中指定 `sslrootcert`，并用证书覆盖的主机名连接。首次启动会创建所需表和索引。同一实例仍按原来的方式设置 GitHub、Webhook 和审核凭据。各实例应使用同一份注册表，并能在相同的绝对路径读写登记的 Git 镜像。
+
+本地开发使用无 TLS 的 PostgreSQL 时，可在 DSN 中指定 `sslmode=disable`，并为 `serve` 或 `import-state` 加上 `-allow-local-postgres`。该选项只允许回环地址、`localhost` 或本地 Unix 套接字，也会检查连接实际使用的 `hostaddr`。
 
 在两个终端里分别运行下面的命令。第一条监听 8080，第二条监听 8081。
 
@@ -182,7 +186,7 @@ go run ./cmd/docreview impact -config examples/impact/impact.json -out out/impac
 
 ## 三分钟演示
 
-需要 Go 1.27.5 或更新的已修补版本。分析目录快照可离线运行。Git PR 分析另需 Git。
+需要 Go 1.27.5 或更新的已修补版本。分析目录快照可离线运行。Git PR 分析另需 Git。Windows 上使用 Git for Windows 2.56.1.windows.2 或更新的已修补版本。[Git for Windows 发布说明](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2)
 
 ~~~powershell
 go run ./cmd/docreview analyze -base-dir examples/demo/base -head-dir examples/demo/head -out out/demo

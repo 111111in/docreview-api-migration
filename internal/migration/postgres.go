@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,12 +29,12 @@ const (
 	databaseTimeout = 15 * time.Second
 )
 
-func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
-	db, err := sql.Open("postgres", dsn)
+func OpenPostgres(ctx context.Context, dsn string, allowLocal bool) (*PostgresStore, error) {
+	connector, err := postgresConnector(dsn, allowLocal)
 	if err != nil {
-		// Driver configuration errors may contain values from the connection string.
-		return nil, fmt.Errorf("invalid PostgreSQL connection settings")
+		return nil, err
 	}
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(24)
 	db.SetMaxIdleConns(8)
 	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
@@ -48,6 +50,69 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		return nil, fmt.Errorf("initialize PostgreSQL migration store: %w", err)
 	}
 	return &PostgresStore{db: db, leaseFor: taskTimeout + time.Minute}, nil
+}
+
+func postgresConnector(dsn string, allowLocal bool) (*pq.Connector, error) {
+	invalid := errors.New("invalid PostgreSQL connection settings")
+	cfg, err := pq.NewConfig(dsn)
+	if err != nil {
+		// Driver configuration errors may contain values from the connection string.
+		return nil, invalid
+	}
+	if !allowLocal {
+		cfg.SSLMode = pq.SSLModeVerifyFull
+	}
+	if cfg.ConnectTimeout <= 0 || cfg.ConnectTimeout > databaseTimeout {
+		cfg.ConnectTimeout = databaseTimeout
+	}
+	connector, err := pq.NewConnectorConfig(cfg)
+	if err != nil {
+		return nil, invalid
+	}
+	if allowLocal {
+		connector.Dialer(localPostgresDialer{})
+	}
+	return connector, nil
+}
+
+var errRemotePostgres = errors.New("-allow-local-postgres requires a loopback address or local Unix socket")
+
+type localPostgresDialer struct{}
+
+func (d localPostgresDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+func (d localPostgresDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.DialContext(ctx, network, address)
+}
+
+func (localPostgresDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	var d net.Dialer
+	if network == "unix" && (filepath.IsAbs(address) || strings.HasPrefix(address, "@")) {
+		return d.DialContext(ctx, network, address)
+	}
+	if network != "tcp" {
+		return nil, errRemotePostgres
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, errRemotePostgres
+	}
+	if strings.EqualFold(host, "localhost") {
+		// Resolve localhost without DNS or hosts-file aliases.
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+		if err == nil {
+			return conn, nil
+		}
+		return d.DialContext(ctx, network, net.JoinHostPort("::1", port))
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return nil, errRemotePostgres
+	}
+	return d.DialContext(ctx, network, address)
 }
 
 func (s *PostgresStore) Close() error { return s.db.Close() }

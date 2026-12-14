@@ -3,9 +3,11 @@ package migration
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +19,8 @@ import (
 
 	"docreview/internal/impact"
 	"docreview/internal/review"
+
+	"github.com/lib/pq"
 )
 
 // An isolated schema prevents the integration tests from changing any other database state.
@@ -53,7 +57,7 @@ func postgresTestStores(t *testing.T) (string, *PostgresStore, *PostgresStore) {
 	query.Set("search_path", schema)
 	u.RawQuery = query.Encode()
 	open := func() *PostgresStore {
-		store, err := OpenPostgres(t.Context(), u.String())
+		store, err := OpenPostgres(t.Context(), u.String(), query.Get("sslmode") == "disable")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,6 +65,56 @@ func postgresTestStores(t *testing.T) (string, *PostgresStore, *PostgresStore) {
 		return store
 	}
 	return u.String(), open(), open()
+}
+
+func TestPostgresLocalConnectorRejectsRemoteHostaddr(t *testing.T) {
+	connector, err := postgresConnector("host=localhost hostaddr=192.0.2.1 user=docreview sslmode=disable", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connector.Connect(t.Context()); !errors.Is(err, errRemotePostgres) {
+		t.Fatalf("expected refusal before dialing a non-loopback address, got %v", err)
+	}
+}
+
+func TestPostgresRejectsPlaintextWithDefaultSettings(t *testing.T) {
+	dsn := os.Getenv("DOCREVIEW_TEST_POSTGRES_DSN")
+	u, err := url.Parse(dsn)
+	if err != nil || u.Query().Get("sslmode") != "disable" {
+		t.Skip("requires a loopback PostgreSQL test instance without TLS")
+	}
+	if store, err := OpenPostgres(t.Context(), dsn, false); err == nil {
+		store.Close()
+		t.Fatal("default settings accepted a plaintext PostgreSQL connection")
+	} else if !errors.Is(err, pq.ErrSSLNotSupported) {
+		t.Fatalf("expected PostgreSQL to refuse TLS, got %v", err)
+	}
+}
+
+func TestPostgresVerifiesTLSHostname(t *testing.T) {
+	u, err := url.Parse(os.Getenv("DOCREVIEW_TEST_POSTGRES_DSN"))
+	if err != nil || u.Hostname() != "localhost" || u.Query().Get("sslrootcert") == "" {
+		t.Skip("requires a TLS PostgreSQL test instance on localhost and an explicit CA file")
+	}
+	store, err := OpenPostgres(t.Context(), u.String(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	query := u.Query()
+	query.Set("hostaddr", "127.0.0.1")
+	query.Set("sslmode", "require")
+	u.Host = net.JoinHostPort("wrong-name.invalid", u.Port())
+	u.RawQuery = query.Encode()
+	store, err = OpenPostgres(t.Context(), u.String(), false)
+	if err == nil {
+		store.Close()
+		t.Fatal("default settings accepted a mismatched certificate hostname")
+	}
+	var mismatch x509.HostnameError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("expected certificate hostname verification error, got %v", err)
+	}
 }
 
 func postgresFixture(number int) (Pull, Config) {
@@ -155,7 +209,12 @@ func TestPostgresClaimChild(t *testing.T) {
 	if path == "" {
 		t.Skip("child lease process")
 	}
-	store, err := OpenPostgres(t.Context(), os.Getenv("DOCREVIEW_TEST_CHILD_DSN"))
+	dsn := os.Getenv("DOCREVIEW_TEST_CHILD_DSN")
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenPostgres(t.Context(), dsn, u.Query().Get("sslmode") == "disable")
 	if err != nil {
 		t.Fatal(err)
 	}

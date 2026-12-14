@@ -7,13 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,7 +67,7 @@ func TestWebhookKeysStayWithinRepository(t *testing.T) {
 	}
 }
 
-func TestLookupBudgetAndCheckCoalescing(t *testing.T) {
+func TestLookupBudgetAndFreshCheckRuns(t *testing.T) {
 	now := time.Now()
 	var limit lookupBudget
 	for range 30 {
@@ -80,26 +79,65 @@ func TestLookupBudgetAndCheckCoalescing(t *testing.T) {
 		t.Fatal("incorrect lookup limit, identity separation, or reset")
 	}
 	g := newGitHub("test")
-	var calls atomic.Int32
+	calls := 0
 	ref := strings.Repeat("c", 40)
 	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
-		calls.Add(1)
-		return checkResponse(t, ref, ref), nil
+		calls++
+		if calls == 1 {
+			return checkResponse(t, ref, ref), nil
+		}
+		return jsonResponse(t, map[string]any{"total_count": 1, "check_runs": []any{
+			map[string]any{"id": 2, "name": "consumer-contract", "head_sha": ref, "status": "in_progress", "app": map[string]string{"slug": "fixture-ci"}},
+		}}), nil
 	})
 	rules := []RequiredCheck{{Name: "consumer-contract", App: "fixture-ci"}}
-	var group sync.WaitGroup
-	for _, user := range []string{"alice", "bob"} {
-		group.Go(func() {
-			ctx := context.WithValue(t.Context(), operatorKey{}, user)
-			checks, err := g.draftCheckRuns(ctx, "/repos/example/api", ref, rules)
-			if err != nil || !allPassed(checks) {
-				t.Errorf("unexpected checks: %+v %v", checks, err)
-			}
-		})
+	ctx := context.WithValue(t.Context(), operatorKey{}, "alice")
+	checks, err := g.draftCheckRuns(ctx, "/repos/example/api", ref, rules)
+	if err != nil || !allPassed(checks) {
+		t.Fatalf("expected passing checks on the first request: %+v %v", checks, err)
 	}
-	group.Wait()
-	if calls.Load() != 1 {
-		t.Fatalf("identical remote check queries were not merged: %d", calls.Load())
+	checks, err = g.draftCheckRuns(ctx, "/repos/example/api", ref, rules)
+	if err != nil || allPassed(checks) || calls != 2 {
+		t.Fatalf("expected an in-progress result after rerun on the same commit: %+v %v, remote calls %d", checks, err, calls)
+	}
+}
+
+type unreadWebhookBody struct{ t *testing.T }
+
+func (b unreadWebhookBody) Read([]byte) (int, error) {
+	b.t.Error("request body read before a budget slot was available")
+	return 0, io.EOF
+}
+
+func TestWebhookBudgetStopsBeforeReadingBody(t *testing.T) {
+	budget := &requestBudget{concurrent: 1, perMinute: 2}
+	if !budget.acquire(httptest.NewRecorder(), "", time.Now()) {
+		t.Fatal("could not reserve first slot")
+	}
+	defer budget.release()
+	h := handler{webhookBudget: budget}
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/github", unreadWebhookBody{t})
+	r.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("0", 64))
+	w := httptest.NewRecorder()
+	h.webhook(w, r)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected rate limit with Retry-After, got %d %v", w.Code, w.Header())
+	}
+}
+
+func TestEvidenceSizeAndCancellation(t *testing.T) {
+	m := &Migration{Jobs: []Job{{Name: "client", Report: json.RawMessage(`{"report":true}`)}}}
+	if _, err := prepareEvidence(t.Context(), m, len(m.Jobs[0].Report)); !errors.Is(err, errEvidenceTooLarge) {
+		t.Fatalf("the size budget must include the evidence manifest: %v", err)
+	}
+	entries, err := prepareEvidence(t.Context(), m, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := writeEvidence(ctx, io.Discard, entries); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled ZIP export, got %v", err)
 	}
 }
 

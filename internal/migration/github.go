@@ -26,7 +26,7 @@ type github struct {
 	token         string
 	client        *http.Client
 	budget        lookupBudget
-	checkCache    checkCache
+	checkLookups  checkLookups
 	operatorSlots chan struct{}
 }
 

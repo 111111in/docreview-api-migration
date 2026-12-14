@@ -34,20 +34,18 @@ func (b *lookupBudget) allow(name string, now time.Time) bool {
 	return true
 }
 
-type cachedChecks struct {
+type pendingChecks struct {
 	done  chan struct{}
 	reads []CheckResult
 	err   error
-	until time.Time
 }
 
-type checkCache struct {
+type checkLookups struct {
 	mu      sync.Mutex
-	entries map[string]*cachedChecks
+	entries map[string]*pendingChecks
 }
 
-// Cache immutable check queries by commit and policy. The draft and target
-// branch are checked live around each request, including cache hits.
+// Share in-flight reads only. A check run can change on the same commit.
 func (g *github) draftCheckRuns(ctx context.Context, repo, revision string, rules []RequiredCheck) ([]CheckResult, error) {
 	if ctx.Value(operatorKey{}) == nil {
 		return g.requiredChecks(ctx, repo, revision, rules)
@@ -58,16 +56,10 @@ func (g *github) draftCheckRuns(ctx context.Context, repo, revision string, rule
 		key.WriteString("\x00" + rule.Name + "\x00" + rule.App + "\x00" + strconv.FormatInt(rule.WorkflowID, 10))
 	}
 	id := key.String()
-	cache := &g.checkCache
-	cache.mu.Lock()
-	now := time.Now()
-	for k, entry := range cache.entries {
-		if !entry.until.IsZero() && !now.Before(entry.until) {
-			delete(cache.entries, k)
-		}
-	}
-	if existing := cache.entries[id]; existing != nil {
-		cache.mu.Unlock()
+	lookups := &g.checkLookups
+	lookups.mu.Lock()
+	if existing := lookups.entries[id]; existing != nil {
+		lookups.mu.Unlock()
 		select {
 		case <-existing.done:
 			return existing.reads, existing.err
@@ -75,26 +67,22 @@ func (g *github) draftCheckRuns(ctx context.Context, repo, revision string, rule
 			return nil, ctx.Err()
 		}
 	}
-	if len(cache.entries) >= 128 {
-		cache.mu.Unlock()
+	if len(lookups.entries) >= 128 {
+		lookups.mu.Unlock()
 		return nil, errLookupLimited
 	}
-	current := &cachedChecks{done: make(chan struct{})}
-	if cache.entries == nil {
-		cache.entries = make(map[string]*cachedChecks)
+	current := &pendingChecks{done: make(chan struct{})}
+	if lookups.entries == nil {
+		lookups.entries = make(map[string]*pendingChecks)
 	}
-	cache.entries[id] = current
-	cache.mu.Unlock()
+	lookups.entries[id] = current
+	lookups.mu.Unlock()
 
 	results, err := g.requiredChecks(ctx, repo, revision, rules)
-	cache.mu.Lock()
+	lookups.mu.Lock()
 	current.reads, current.err = results, err
-	if err != nil {
-		delete(cache.entries, id)
-	} else {
-		current.until = time.Now().Add(15 * time.Second)
-	}
+	delete(lookups.entries, id)
 	close(current.done)
-	cache.mu.Unlock()
+	lookups.mu.Unlock()
 	return results, err
 }

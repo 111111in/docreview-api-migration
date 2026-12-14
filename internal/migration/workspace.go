@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -86,6 +87,10 @@ type evidenceManifest struct {
 }
 
 func (h handler) exportEvidence(w http.ResponseWriter, r *http.Request) {
+	if !h.exportBudget.acquire(w, caller(r).name, time.Now()) {
+		return
+	}
+	defer h.exportBudget.release()
 	m, err := h.migration(r)
 	if err != nil {
 		fail(w, err)
@@ -95,53 +100,72 @@ func (h handler) exportEvidence(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	for i := range m.Jobs {
-		job := &m.Jobs[i]
-		if modelReviewRequired(job) {
-			job.Patch = ""
+	const maxEvidenceBytes = 32 << 20
+	entries, err := prepareEvidence(r.Context(), m, maxEvidenceBytes)
+	if errors.Is(err, errEvidenceTooLarge) {
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err != nil {
+		if r.Context().Err() == nil {
+			fail(w, err)
 		}
-		if !namePattern.MatchString(job.Name) || job.Patch != "" && job.Tree != "" &&
-			fmt.Sprintf("%x", sha256.Sum256([]byte(job.Patch))) != job.PatchSHA {
-			fail(w, errors.New("invalid stored evidence for job "+job.Name))
-			return
-		}
+		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", "attachment; filename=docreview-"+m.ID+".zip")
-	if err := writeEvidence(w, m); err != nil {
+	if err := writeEvidence(r.Context(), w, entries); err != nil && r.Context().Err() == nil {
 		slog.Warn("write migration evidence archive", "migration", m.ID, "error", err)
 	}
 }
 
-func writeEvidence(w io.Writer, m *Migration) (err error) {
-	archive := zip.NewWriter(w)
-	defer func() { err = errors.Join(err, archive.Close()) }()
-	write := func(path string, data []byte) (*evidenceFile, error) {
-		entry, err := archive.Create(path)
-		if err != nil {
-			return nil, err
+var errEvidenceTooLarge = errors.New("evidence archive exceeds the uncompressed size limit")
+
+type evidenceEntry struct {
+	path string
+	data []byte
+}
+
+func prepareEvidence(ctx context.Context, m *Migration, remaining int) ([]evidenceEntry, error) {
+	var entries []evidenceEntry
+	add := func(path string, data []byte) (*evidenceFile, error) {
+		if len(data) > remaining {
+			return nil, errEvidenceTooLarge
 		}
-		if _, err := entry.Write(data); err != nil {
-			return nil, err
-		}
+		remaining -= len(data)
+		entries = append(entries, evidenceEntry{path, data})
 		return &evidenceFile{Path: path, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}, nil
 	}
 	manifest := evidenceManifest{Version: 1, ID: m.ID, Pull: m.Pull, Created: m.Created, Exported: time.Now().UTC(),
 		EvidenceExpiredAt: m.EvidenceExpiredAt, Jobs: make([]evidenceJob, 0, len(m.Jobs))}
-	for _, job := range m.Jobs {
+	for i := range m.Jobs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		job := &m.Jobs[i]
+		if !namePattern.MatchString(job.Name) {
+			return nil, errors.New("invalid stored evidence job name")
+		}
 		evidence := evidenceJob{Name: job.Name, Status: job.Status, Revision: job.Revision, Tree: job.Tree, PatchSHA: job.PatchSHA,
 			Draft: job.DraftURL, DraftRevision: job.DraftRevision, Audit: job.Audit}
 		prefix := "jobs/" + job.Name + "/"
+		var err error
 		if len(job.Report) > 0 {
-			evidence.Report, err = write(prefix+"report.json", job.Report)
+			evidence.Report, err = add(prefix+"report.json", job.Report)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
-		if job.Patch != "" && job.Tree != "" {
-			evidence.Patch, err = write(prefix+"change.patch", []byte(job.Patch))
+		if job.Patch != "" && job.Tree != "" && !modelReviewRequired(job) {
+			if len(job.Patch) > remaining {
+				return nil, errEvidenceTooLarge
+			}
+			evidence.Patch, err = add(prefix+"change.patch", []byte(job.Patch))
 			if err != nil {
-				return err
+				return nil, err
+			}
+			if evidence.Patch.SHA256 != job.PatchSHA {
+				return nil, errors.New("invalid stored evidence patch hash for job " + job.Name)
 			}
 		}
 		manifest.Jobs = append(manifest.Jobs, evidence)
@@ -151,17 +175,44 @@ func writeEvidence(w io.Writer, m *Migration) (err error) {
 		retirement.RecentEvents = nil
 		data, err := json.MarshalIndent(retirement, "", "  ")
 		if err != nil {
-			return err
+			return nil, err
 		}
-		manifest.Retirement, err = write("retirement.json", data)
+		manifest.Retirement, err = add("retirement.json", data)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
+		return nil, err
+	}
+	if len(data) > remaining {
+		return nil, errEvidenceTooLarge
+	}
+	return append(entries, evidenceEntry{"manifest.json", data}), nil
+}
+
+func writeEvidence(ctx context.Context, w io.Writer, entries []evidenceEntry) error {
+	archive := zip.NewWriter(w)
+	for _, file := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entry, err := archive.Create(file.path)
+		if err != nil {
+			return err
+		}
+		for chunk := range slices.Chunk(file.data, 32<<10) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := entry.Write(chunk); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err = write("manifest.json", data)
-	return err
+	return archive.Close()
 }
