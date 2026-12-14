@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/build"
 	"go/importer"
 	"go/token"
 	"go/types"
@@ -57,14 +58,37 @@ type Report struct {
 }
 
 type ConsumerReport struct {
-	Name            string    `json:"name"`
-	Revision        string    `json:"revision"`
-	Files           int       `json:"files_scanned"`
-	Requests        int       `json:"matched_requests"`
-	ChangedRequests int       `json:"requests_to_changed_operations,omitempty"`
-	Findings        []Finding `json:"findings"`
-	Warnings        []string  `json:"warnings,omitempty"`
-	Patch           string    `json:"-"`
+	Name              string         `json:"name"`
+	Revision          string         `json:"revision"`
+	Files             int            `json:"files_scanned"`
+	Requests          int            `json:"matched_requests"`
+	ChangedRequests   int            `json:"requests_to_changed_operations,omitempty"`
+	MatchedOperations map[string]int `json:"-"`
+	Findings          []Finding      `json:"findings"`
+	Warnings          []string       `json:"warnings,omitempty"`
+	Patch             string         `json:"-"`
+}
+
+type BuildTarget struct {
+	GOOS   string   `json:"goos"`
+	GOARCH string   `json:"goarch"`
+	Tags   []string `json:"tags,omitempty"`
+	CGO    bool     `json:"cgo,omitempty"`
+}
+
+var buildTag = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
+
+func (target BuildTarget) Validate() error {
+	const systems = "aix android darwin dragonfly freebsd illumos ios js linux netbsd openbsd plan9 solaris wasip1 windows"
+	if !slices.Contains(strings.Fields(systems), target.GOOS) || types.SizesFor("gc", target.GOARCH) == nil || len(target.Tags) > 16 {
+		return fmt.Errorf("invalid Go build target %s/%s", target.GOOS, target.GOARCH)
+	}
+	for _, tag := range target.Tags {
+		if len(tag) > 64 || !buildTag.MatchString(tag) {
+			return fmt.Errorf("invalid Go build tag %q", tag)
+		}
+	}
+	return nil
 }
 
 type Finding struct {
@@ -310,6 +334,23 @@ func Prepare(ctx context.Context, provider Provider, keep func(contract.Change) 
 }
 
 func (s *Scanner) Scan(ctx context.Context, c Consumer) (ConsumerReport, error) {
+	buildContext := build.Default
+	buildContext.CgoEnabled = false
+	return s.scan(ctx, c, buildContext, true)
+}
+
+func (s *Scanner) ScanBuild(ctx context.Context, c Consumer, target BuildTarget) (ConsumerReport, error) {
+	if err := target.Validate(); err != nil {
+		return ConsumerReport{}, err
+	}
+	buildContext := build.Default
+	buildContext.GOOS, buildContext.GOARCH = target.GOOS, target.GOARCH
+	buildContext.BuildTags, buildContext.ToolTags = target.Tags, nil
+	buildContext.CgoEnabled = target.CGO
+	return s.scan(ctx, c, buildContext, false)
+}
+
+func (s *Scanner) scan(ctx context.Context, c Consumer, buildContext build.Context, generatePatch bool) (ConsumerReport, error) {
 	if err := ctx.Err(); err != nil {
 		return ConsumerReport{}, err
 	}
@@ -322,5 +363,5 @@ func (s *Scanner) Scan(ctx context.Context, c Consumer) (ConsumerReport, error) 
 	if err != nil || len(s.changes) == 0 {
 		return result, err
 	}
-	return scan(ctx, c, tree, s.standard, s.next, s.changes, result)
+	return scan(ctx, c, tree, s.standard, s.next, s.changes, result, buildContext, generatePatch)
 }

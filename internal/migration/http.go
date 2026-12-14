@@ -37,7 +37,8 @@ func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, acces
 		webhookPeerSeed: maphash.MakeSeed(),
 		webhookIngress:  &requestBudget{concurrent: 8, perActor: 120, concurrentPerActor: 2},
 		webhookBudget:   &requestBudget{concurrent: 8, perMinute: 120, perActor: 60},
-		exportBudget:    &requestBudget{concurrent: 2, perMinute: 20, perActor: 6}}
+		exportBudget:    &requestBudget{concurrent: 2, perMinute: 20, perActor: 6},
+		readBudget:      &requestBudget{concurrent: 6, concurrentPerActor: 2, perMinute: 300, perActor: 90}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
@@ -67,6 +68,7 @@ type handler struct {
 	webhookIngress  *requestBudget
 	webhookBudget   *requestBudget
 	exportBudget    *requestBudget
+	readBudget      *requestBudget
 }
 
 type requestBudget struct {
@@ -272,7 +274,7 @@ func (h handler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
-	m, err := h.migration(r)
+	m, err := h.migration(r, readMetadata)
 	if err != nil {
 		fail(w, err)
 		return
@@ -309,10 +311,10 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 			v.Status, v.Error = Superseded, policyErr.Error()
 		}
 		path := "/migrations/" + m.ID + "/jobs/" + job.Name
-		if policyErr == nil && len(job.Report) > 0 {
+		if policyErr == nil && job.reportPresent {
 			v.Report = path + "/report"
 		}
-		if policyErr == nil && job.Patch != "" && job.Tree != "" && !modelReviewRequired(&job) {
+		if policyErr == nil && job.patchPresent && job.Tree != "" && !modelReviewRequired(&job) {
 			v.Patch = path + "/patch"
 		}
 		if policyErr == nil && job.DraftURL != "" && job.Target != nil && len(job.Target.Checks) > 0 {
@@ -331,7 +333,7 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
-	m, err := h.migration(r)
+	m, err := h.migration(r, readRetirement)
 	if err != nil {
 		fail(w, err)
 		return
@@ -348,7 +350,7 @@ func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) scheduleRetirement(w http.ResponseWriter, r *http.Request) {
-	m, err := h.migration(r)
+	m, err := h.migration(r, readPolicy)
 	if err != nil {
 		fail(w, err)
 		return
@@ -397,7 +399,7 @@ func statusReason(status Status) string {
 }
 
 func (h handler) patch(w http.ResponseWriter, r *http.Request) {
-	job, err := h.policyJob(r)
+	job, err := h.policyJob(r, readPatch)
 	if err != nil {
 		fail(w, err)
 		return
@@ -416,7 +418,7 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) report(w http.ResponseWriter, r *http.Request) {
-	job, err := h.policyJob(r)
+	job, err := h.policyJob(r, readReport)
 	if err != nil {
 		fail(w, err)
 		return
@@ -429,7 +431,7 @@ func (h handler) report(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) checks(w http.ResponseWriter, r *http.Request) {
-	job, err := h.policyJob(r)
+	job, err := h.policyJob(r, readPolicy)
 	if err != nil {
 		fail(w, err)
 		return
@@ -458,7 +460,7 @@ func (h handler) checks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) approve(w http.ResponseWriter, r *http.Request) {
-	job, err := h.policyJob(r)
+	job, err := h.policyJob(r, readMetadata)
 	if err != nil {
 		fail(w, err)
 		return
@@ -507,7 +509,7 @@ func (h handler) approve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) retry(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.policyJob(r); err != nil {
+	if _, err := h.policyJob(r, readPolicy); err != nil {
 		fail(w, err)
 		return
 	}
@@ -534,8 +536,8 @@ func (h handler) retry(w http.ResponseWriter, r *http.Request) {
 	h.actionResult(w, err)
 }
 
-func (h handler) policyJob(r *http.Request) (*Job, error) {
-	m, err := h.migration(r)
+func (h handler) policyJob(r *http.Request, view snapshotRead) (*Job, error) {
+	m, err := h.migration(r, view)
 	if err != nil {
 		return nil, err
 	}
@@ -562,6 +564,8 @@ func fail(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errConflict):
 		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, errSnapshotTooLarge):
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 	case errors.Is(err, errAtCapacity):
 		w.Header().Set("Retry-After", "3600")
 		http.Error(w, err.Error(), http.StatusTooManyRequests)

@@ -31,10 +31,11 @@ type Provider struct {
 
 type Consumer struct {
 	impact.Consumer
-	GitHub string          `json:"github,omitempty"`
-	Branch string          `json:"branch,omitempty"`
-	Fetch  bool            `json:"fetch,omitempty"`
-	Checks []RequiredCheck `json:"required_checks,omitempty"`
+	GitHub       string               `json:"github,omitempty"`
+	Branch       string               `json:"branch,omitempty"`
+	Fetch        bool                 `json:"fetch,omitempty"`
+	Checks       []RequiredCheck      `json:"required_checks,omitempty"`
+	BuildTargets []impact.BuildTarget `json:"build_targets,omitempty"`
 }
 
 type RequiredCheck struct {
@@ -170,6 +171,14 @@ func (c Config) validate() error {
 		}
 		if err := validateChecks(target.Checks); err != nil {
 			return fmt.Errorf("consumer %q: %w", target.Name, err)
+		}
+		if len(target.BuildTargets) > 8 {
+			return fmt.Errorf("consumer %q has more than eight Go build targets", target.Name)
+		}
+		for _, build := range target.BuildTargets {
+			if err := build.Validate(); err != nil {
+				return fmt.Errorf("consumer %q: %w", target.Name, err)
+			}
 		}
 	}
 	return nil

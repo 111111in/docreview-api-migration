@@ -10,7 +10,7 @@ import (
 // Older releases could store a ready documentation patch based only on model
 // association. Recheck the stored report before accepting its approval.
 func modelReviewRequired(job *Job) bool {
-	if job.Target != nil || job.Patch == "" {
+	if job.Target != nil || job.Patch == "" && !job.patchPresent {
 		return false
 	}
 	var report review.Report

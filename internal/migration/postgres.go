@@ -155,24 +155,12 @@ func decodeMigration(row *sql.Row) (*Migration, error) {
 }
 
 func (s *PostgresStore) get(id string) (*Migration, error) {
-	return s.getForProviders(context.Background(), id, nil)
-}
-
-func (s *PostgresStore) getScoped(ctx context.Context, id string, identity principal) (*Migration, error) {
-	if identity.name == "" {
-		return nil, errNotFound
-	}
-	return s.getForProviders(ctx, id, identity.providers)
-}
-
-func (s *PostgresStore) getForProviders(ctx context.Context, id string, providers []string) (*Migration, error) {
 	if !idPattern.MatchString(id) {
 		return nil, errNotFound
 	}
-	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
 	defer cancel()
-	return decodeMigration(s.db.QueryRowContext(ctx, `SELECT document FROM docreview_migrations
-		WHERE id = $1 AND ($2::text[] IS NULL OR provider = ANY($2))`, id, pq.Array(providers)))
+	return decodeMigration(s.db.QueryRowContext(ctx, `SELECT document FROM docreview_migrations WHERE id = $1`, id))
 }
 
 func lockedMigration(ctx context.Context, tx *sql.Tx, id string) (*Migration, error) {

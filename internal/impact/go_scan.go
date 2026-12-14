@@ -66,7 +66,7 @@ func (c *packageCoverage) addExcluded(text string) {
 }
 
 func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Importer, doc *contract.Document,
-	changes map[string][]contract.Change, result ConsumerReport) (ConsumerReport, error) {
+	changes map[string][]contract.Change, result ConsumerReport, buildContext build.Context, generatePatch bool) (ConsumerReport, error) {
 	names, err := tree.Go(c.Roots)
 	if err != nil {
 		return result, err
@@ -74,6 +74,7 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 	fset := token.NewFileSet()
 	groups := make(map[string][]inputFile)
 	coverage := make(map[string]*packageCoverage)
+	result.MatchedOperations = make(map[string]int)
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -101,8 +102,6 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 			scope.addExcluded(text)
 			continue
 		}
-		buildContext := build.Default
-		buildContext.CgoEnabled = false
 		buildContext.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(text)), nil }
 		applicable, err := buildContext.MatchFile(".", path.Base(name))
 		if err != nil {
@@ -133,7 +132,7 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 			return result, err
 		}
 		files := groups[key]
-		a, typeErr := analyzePackage(key, files, fset, standard, c, *coverage[path.Dir(files[0].name)])
+		a, typeErr := analyzePackage(key, files, fset, standard, c, *coverage[path.Dir(files[0].name)], types.SizesFor("gc", buildContext.GOARCH))
 		if typeErr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", key, typeErr))
 		}
@@ -153,6 +152,7 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 					return true
 				}
 				result.ChangedRequests++
+				result.MatchedOperations[op]++
 				literal := a.requestLiteral(body)
 				affected, replacements, evidence := a.evaluate(literal, changes[op])
 				if len(affected) == 0 {
@@ -165,7 +165,7 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 					File: file.name, Line: fset.Position(call.Pos()).Line, Operation: op,
 					Status: Manual, Evidence: origin + " · " + evidence, Changes: affected,
 				}
-				if typeErr == nil && len(replacements) > 0 {
+				if generatePatch && typeErr == nil && len(replacements) > 0 {
 					finding.Status = PatchReady
 					for _, replacement := range replacements {
 						fileEdits[replacement.file] = append(fileEdits[replacement.file], replacement.Edit)
@@ -202,7 +202,7 @@ func scan(ctx context.Context, c Consumer, tree goSnapshot, standard types.Impor
 	return result, nil
 }
 
-func analyzePackage(name string, files []inputFile, fset *token.FileSet, standard types.Importer, c Consumer, coverage packageCoverage) (*analysis, error) {
+func analyzePackage(name string, files []inputFile, fset *token.FileSet, standard types.Importer, c Consumer, coverage packageCoverage, sizes types.Sizes) (*analysis, error) {
 	a := &analysis{
 		fset: fset, info: types.Info{
 			Types: make(map[ast.Expr]types.TypeAndValue), Uses: make(map[*ast.Ident]types.Object),
@@ -216,7 +216,7 @@ func analyzePackage(name string, files []inputFile, fset *token.FileSet, standar
 	for _, file := range files {
 		asts = append(asts, file.tree)
 	}
-	config := types.Config{Importer: standard, Error: func(error) {}}
+	config := types.Config{Importer: standard, Sizes: sizes, Error: func(error) {}}
 	_, err := config.Check(name, fset, asts, &a.info)
 	for _, obj := range a.info.Uses {
 		a.uses[obj]++

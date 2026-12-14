@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
 
 type Access struct {
@@ -116,13 +117,19 @@ func (h handler) reviewer(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "workspace identity is read-only", http.StatusForbidden)
 			return
 		}
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && h.readBudget != nil {
+			if !h.readBudget.acquire(w, p.name, time.Now()) {
+				return
+			}
+			defer h.readBudget.release(p.name)
+		}
 		next(w, r.WithContext(context.WithValue(r.Context(), accessContextKey{}, p)))
 	}
 }
 
-func (h handler) migration(r *http.Request) (*Migration, error) {
+func (h handler) migration(r *http.Request, view snapshotRead) (*Migration, error) {
 	identity := caller(r)
-	m, err := h.worker.store.getScoped(r.Context(), r.PathValue("id"), identity)
+	m, err := h.worker.store.readScoped(r.Context(), r.PathValue("id"), identity, view, r.PathValue("job"))
 	if err != nil {
 		return nil, err
 	}

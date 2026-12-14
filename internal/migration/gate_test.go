@@ -14,7 +14,40 @@ import (
 	"testing"
 
 	"docreview/internal/impact"
+
+	"gopkg.in/yaml.v3"
 )
+
+func TestRetirementWorkflowChecksTheMergeGroupCommit(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "examples", "migration", "retirement-workflow.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		On   map[string]struct{ Types []string } `yaml:"on"`
+		Jobs map[string]struct {
+			Name  string
+			Steps []struct {
+				Name string
+				Env  map[string]string
+			}
+		}
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	_, pulls := workflow.On["pull_request"]
+	if !pulls || !slices.Contains(workflow.On["merge_group"].Types, "checks_requested") || workflow.Jobs["retirement"].Name != "DocReview retirement" {
+		t.Fatal("the same required check must run for pull requests and queued merges")
+	}
+	for _, step := range workflow.Jobs["retirement"].Steps {
+		if step.Name == "Verify retirement evidence" && strings.Contains(step.Env["HEAD_SHA"], "github.event.merge_group.head_sha ||") &&
+			strings.Contains(step.Env["BASE_SHA"], "github.event.merge_group.base_sha ||") {
+			return
+		}
+	}
+	t.Fatal("queued merges must verify the merge group's own base and head SHAs")
+}
 
 func TestRetirementGateRequiresManualReviewForUnverifiedRequestObject(t *testing.T) {
 	provider := t.TempDir()
@@ -62,7 +95,8 @@ func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 
 	branches, tested := map[string]string{}, map[string]string{}
 	branchCalls := map[string]int{}
-	var drift string
+	checkCalls := map[string]int{}
+	var drift, rerun string
 	for _, c := range config.Consumers {
 		branches[c.Name] = runGit(t, c.Repo, "", "rev-parse", "HEAD")
 		tested[c.Name] = branches[c.Name]
@@ -85,11 +119,16 @@ func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 			}
 			return jsonResponse(t, map[string]githubRef{"object": {SHA: revision}}), nil
 		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			checkCalls[name]++
 			revision := parts[5]
 			if revision != branches[name] || r.URL.Query().Get("check_name") != "consumer-contract" {
 				t.Fatalf("unexpected check request %s", r.URL)
 			}
-			return checkResponse(t, revision, tested[name]), nil
+			passing := tested[name]
+			if name == rerun && checkCalls[name] == 2 {
+				passing = strings.Repeat("f", 40)
+			}
+			return checkResponse(t, revision, passing), nil
 		default:
 			t.Fatalf("unexpected GitHub request %s", r.URL)
 			return nil, nil
@@ -146,6 +185,13 @@ func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 	if !green.Ready {
 		t.Fatalf("both migrated clients with matching green CI should pass: %+v", green)
 	}
+	rerun = weekly.Name
+	checkCalls[rerun] = 0
+	changedChecks := runGate(t, config, compat, head, g)
+	if changedChecks.Ready || !slices.Contains(changedChecks.Consumers[1].Blockers, "checks_changed_during_gate") {
+		t.Fatalf("a CI result changed on the same commit without blocking retirement: %+v", changedChecks)
+	}
+	rerun = ""
 	testClient(t, eventCLI.Repo, true)
 	testClient(t, weekly.Repo, true)
 	drift = weekly.Name
@@ -153,6 +199,23 @@ func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 	moved := runGate(t, config, compat, head, g)
 	if moved.Ready || !slices.Contains(moved.Consumers[1].Blockers, "branch_changed_during_check") {
 		t.Fatalf("a moving downstream branch must block retirement: %+v", moved)
+	}
+	drift = ""
+	config.Consumers[0].BuildTargets = append(config.Consumers[0].BuildTargets, impact.BuildTarget{GOOS: "windows", GOARCH: "amd64"})
+	writeFixtureFile(t, filepath.Join(eventCLI.Repo, "legacy_windows.go"), `package eventcli
+import ("bytes"; "encoding/json"; "net/http")
+func legacyWindowsRequest(svixURL string) {
+    body, _ := json.Marshal(map[string]any{"event_types": []string{"legacy"}})
+    _, _ = http.NewRequest("POST", svixURL+"/api/v1/app/app_demo/msg/search", bytes.NewReader(body))
+}`)
+	runGit(t, eventCLI.Repo, "", "add", "legacy_windows.go")
+	runGit(t, eventCLI.Repo, "", "commit", "-qm", "Add Windows deployment fixture")
+	branches[eventCLI.Name] = runGit(t, eventCLI.Repo, "", "rev-parse", "HEAD")
+	tested[eventCLI.Name] = branches[eventCLI.Name]
+	platform := runGate(t, config, compat, head, g)
+	builds := platform.Consumers[0].Builds
+	if platform.Ready || len(builds) != 2 || len(builds[0].Blockers) != 0 || !slices.Contains(builds[1].Blockers, "legacy_or_ambiguous_requests") {
+		t.Fatalf("the configured Windows build must check its platform-specific code: %+v", platform)
 	}
 }
 

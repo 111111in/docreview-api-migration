@@ -72,6 +72,8 @@ type Job struct {
 	DraftRevision   string          `json:"draft_revision,omitempty"`
 	Audit           []Audit         `json:"audit"`
 	Target          *Consumer       `json:"target,omitempty"`
+	patchPresent    bool
+	reportPresent   bool
 	lease           string
 }
 
@@ -103,7 +105,7 @@ type StateStore interface {
 	Close() error
 	enqueue(Pull, Config, ...string) (string, bool, error)
 	get(string) (*Migration, error)
-	getScoped(context.Context, string, principal) (*Migration, error)
+	readScoped(context.Context, string, principal, snapshotRead, string) (*Migration, error)
 	browse(context.Context, browseQuery) ([]migrationSummary, error)
 	edit(string, string, func(*Job) error) error
 	claim() (*Migration, *Job, error)
@@ -264,19 +266,6 @@ func newMigration(p Pull, c Config, actor ...string) Migration {
 func (s *Store) get(id string) (*Migration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.read(id)
-}
-
-func (s *Store) getScoped(ctx context.Context, id string, identity principal) (*Migration, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	summary, exists := s.summaries[id]
-	if !exists || !identity.permits(summary.Pull.Repository) {
-		return nil, errNotFound
-	}
 	return s.read(id)
 }
 

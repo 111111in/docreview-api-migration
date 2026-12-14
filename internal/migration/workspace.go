@@ -92,7 +92,7 @@ func (h handler) exportEvidence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.exportBudget.release(actor)
-	m, err := h.migration(r)
+	m, err := h.migration(r, readEvidence)
 	if err != nil {
 		fail(w, err)
 		return

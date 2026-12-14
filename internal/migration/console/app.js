@@ -284,6 +284,14 @@ function drawRetirement(watch, band, controls, route, reload) {
       const row = element("div", "evidence-row");
       row.append(element("strong", "", consumer.name + " · " + (consumer.revision?.slice(0, 12) || "未取得提交")));
       for (const blocker of consumer.blockers || []) row.append(element("p", "", blocker));
+      for (const build of consumer.builds || []) {
+        if (build.blockers?.length) {
+          const target = build.target;
+          const variant = [target.goos + "/" + target.goarch, ...(target.tags || []), target.cgo && "cgo"].filter(Boolean).join(" · ");
+          row.append(element("p", "meta", variant + " · " + build.blockers.join("、")));
+          for (const operation of build.missing_operations || []) row.append(element("p", "meta", operation));
+        }
+      }
       if (consumer.checks?.length) row.append(readChecks(consumer.checks));
       details.append(row);
     }

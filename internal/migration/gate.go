@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"docreview/internal/contract"
 	"docreview/internal/impact"
@@ -30,6 +31,13 @@ type GateConsumer struct {
 	Findings   []impact.Finding `json:"findings,omitempty"`
 	Checks     []CheckResult    `json:"checks,omitempty"`
 	Blockers   []string         `json:"blockers,omitempty"`
+	Builds     []GateBuild      `json:"builds,omitempty"`
+}
+
+type GateBuild struct {
+	Target            impact.BuildTarget `json:"target"`
+	MissingOperations []string           `json:"missing_operations,omitempty"`
+	Blockers          []string           `json:"blockers,omitempty"`
 }
 
 func CheckRetirement(ctx context.Context, config Config, base, head, githubToken string) (*GateReport, error) {
@@ -78,7 +86,18 @@ func checkRetirement(ctx context.Context, config Config, base, head string, g *g
 	for i := range report.Consumers {
 		result := &report.Consumers[i]
 		if len(result.Blockers) == 0 {
-			current, err := g.branchRevision(ctx, "/repos/"+result.Repository, result.Branch)
+			repo := "/repos/" + result.Repository
+			checks, err := g.requiredChecks(ctx, repo, result.Revision, config.Consumers[i].Checks)
+			if err != nil || !allPassed(checks) || !slices.Equal(checks, result.Checks) {
+				result.Blockers = append(result.Blockers, "checks_changed_during_gate")
+			}
+		}
+	}
+	for i := range report.Consumers {
+		result := &report.Consumers[i]
+		if len(result.Blockers) == 0 {
+			repo := "/repos/" + result.Repository
+			current, err := g.branchRevision(ctx, repo, result.Branch)
 			switch {
 			case err != nil:
 				slog.Warn("retirement branch could not be confirmed", "consumer", result.Name, "error", err)
@@ -104,6 +123,9 @@ func (g *github) gateConsumer(ctx context.Context, scanner *impact.Scanner, targ
 	if target.GitHub == "" || len(target.Checks) == 0 {
 		return block("github_branch_and_required_checks_not_configured", nil)
 	}
+	if len(target.BuildTargets) == 0 {
+		return block("go_build_targets_not_configured", nil)
+	}
 	repo := "/repos/" + target.GitHub
 	revision, err := g.branchRevision(ctx, repo, target.Branch)
 	if err != nil {
@@ -119,20 +141,36 @@ func (g *github) gateConsumer(ctx context.Context, scanner *impact.Scanner, targ
 		}
 	}
 	target.Ref = revision
-	consumer, err := scanner.Scan(ctx, target.Consumer)
-	if err != nil {
-		return block("downstream_scan_failed", err)
-	}
-	result.Requests, result.Findings = consumer.ChangedRequests, consumer.Findings
-	if len(consumer.Warnings) > 0 {
-		slog.Warn("retirement scan is incomplete", "consumer", target.Name, "warnings", consumer.Warnings)
-		result.Blockers = append(result.Blockers, "scan_incomplete")
-	}
-	if consumer.ChangedRequests == 0 {
-		result.Blockers = append(result.Blockers, "no_statically_identified_request_to_retiring_operations")
-	}
-	if len(consumer.Findings) > 0 {
-		result.Blockers = append(result.Blockers, "legacy_or_ambiguous_requests")
+	for _, build := range target.BuildTargets {
+		consumer, err := scanner.ScanBuild(ctx, target.Consumer, build)
+		if err != nil {
+			return block("downstream_scan_failed", err)
+		}
+		result.Requests += consumer.ChangedRequests
+		result.Findings = append(result.Findings, consumer.Findings...)
+		coverage := GateBuild{Target: build}
+		if len(consumer.Warnings) > 0 {
+			slog.Warn("retirement scan is incomplete", "consumer", target.Name, "build", build, "warnings", consumer.Warnings)
+			coverage.Blockers = append(coverage.Blockers, "scan_incomplete")
+		}
+		for _, change := range scanner.Report.Changes {
+			if consumer.MatchedOperations[change.Operation] == 0 {
+				coverage.MissingOperations = append(coverage.MissingOperations, change.Operation)
+			}
+		}
+		coverage.MissingOperations = slices.Compact(coverage.MissingOperations)
+		if len(coverage.MissingOperations) > 0 {
+			coverage.Blockers = append(coverage.Blockers, "no_statically_identified_request_to_retiring_operations")
+		}
+		if len(consumer.Findings) > 0 {
+			coverage.Blockers = append(coverage.Blockers, "legacy_or_ambiguous_requests")
+		}
+		for _, reason := range coverage.Blockers {
+			if !slices.Contains(result.Blockers, reason) {
+				result.Blockers = append(result.Blockers, reason)
+			}
+		}
+		result.Builds = append(result.Builds, coverage)
 	}
 	result.Checks, err = g.requiredChecks(ctx, repo, revision, target.Checks)
 	if err != nil {

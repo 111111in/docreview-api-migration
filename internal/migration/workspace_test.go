@@ -54,6 +54,27 @@ func TestPostgresWorkspaceBrowse(t *testing.T) {
 	testWorkspaceBrowse(t, first, second)
 }
 
+func TestPostgresSnapshotLimitAppliesOnlyToSelectedPayload(t *testing.T) {
+	_, store, _ := postgresTestStores(t)
+	pull, config := postgresFixture(7)
+	id, _, err := store.enqueue(pull, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `UPDATE docreview_migrations SET document =
+		jsonb_set(document, '{jobs,0,report}', to_jsonb(repeat('x', $2::integer))) WHERE id = $1`, id, maxSnapshotRead+1); err != nil {
+		t.Fatal(err)
+	}
+	identity := principal{name: "reader", providers: []string{"example/api"}}
+	metadata, err := store.readScoped(t.Context(), id, identity, readMetadata, "")
+	if err != nil || !metadata.Jobs[0].reportPresent || len(metadata.Jobs[0].Report) != 0 {
+		t.Fatalf("the report size must not affect metadata reads: %v", err)
+	}
+	if _, err := store.readScoped(t.Context(), id, identity, readReport, "client"); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatalf("oversized report should be rejected before transfer: %v", err)
+	}
+}
+
 func TestLocalScopedReadChecksIndexBeforeReadingSnapshot(t *testing.T) {
 	store, err := OpenStore(t.TempDir())
 	if err != nil {
@@ -69,8 +90,28 @@ func TestLocalScopedReadChecksIndexBeforeReadingSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := principal{name: "viewer", providers: []string{"example/other"}}
-	if _, err := store.getScoped(t.Context(), id, identity); !errors.Is(err, errNotFound) {
+	if _, err := store.readScoped(t.Context(), id, identity, readMetadata, ""); !errors.Is(err, errNotFound) {
 		t.Fatalf("expected denial before decoding the inaccessible snapshot: %v", err)
+	}
+	if err := os.Truncate(filepath.Join(store.dir, id+".json"), maxSnapshotRead+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.readScoped(t.Context(), id, principal{name: "viewer", providers: []string{"example/api"}}, readMetadata, ""); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatalf("expected oversized file to be rejected before decoding: %v", err)
+	}
+}
+
+func TestWorkspaceReadBudgetStopsBeforeStorage(t *testing.T) {
+	h := handler{access: LocalAccess("reviewer"), readBudget: &requestBudget{concurrent: 2, concurrentPerActor: 1}}
+	if !h.readBudget.acquire(httptest.NewRecorder(), "local-reviewer", time.Now()) {
+		t.Fatal("failed to reserve the reader slot")
+	}
+	defer h.readBudget.release("local-reviewer")
+	response := workspaceRequest(h.reviewer(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("read handler ran before it acquired a budget slot")
+	}), http.MethodGet, "/migrations", "", true)
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected read limit with retry interval, got %d", response.Code)
 	}
 }
 
@@ -89,9 +130,19 @@ func testWorkspaceBrowse(t *testing.T, writer, reader StateStore) {
 	if err := writer.edit(ids[1], "client", func(job *Job) error {
 		job.transition(Ready, "")
 		job.Report = json.RawMessage(`{"internal_evidence_marker":true}`)
+		job.Patch = "fixture patch"
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	identity := principal{name: "reader", providers: []string{"example/api"}}
+	metadata, err := reader.readScoped(t.Context(), ids[1], identity, readMetadata, "")
+	if err != nil || !metadata.Jobs[0].patchPresent || !metadata.Jobs[0].reportPresent || metadata.Jobs[0].Patch != "" || len(metadata.Jobs[0].Report) != 0 {
+		t.Fatalf("metadata should expose artifact availability without their payloads: %+v %v", metadata, err)
+	}
+	selected, err := reader.readScoped(t.Context(), ids[1], identity, readPatch, "client")
+	if err != nil || selected.Jobs[0].Patch != "fixture patch" || len(selected.Jobs[0].Report) != 0 {
+		t.Fatalf("patch read should return only the requested artifact: %+v %v", selected, err)
 	}
 	pull.Repository = "example/other"
 	if _, _, err := writer.enqueue(pull, config); err != nil {

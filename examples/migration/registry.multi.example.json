@@ -15,6 +15,7 @@
           "branch": "main",
           "roots": ["internal/billing"],
           "hosts": ["billing.example.test"],
+          "build_targets": [{"goos": "linux", "goarch": "amd64"}],
           "required_checks": [{"name": "contract", "app": "github-actions", "workflow_id": 123456789}],
           "fetch": true
         },
@@ -25,6 +26,7 @@
           "branch": "main",
           "roots": ["."],
           "hosts": ["billing.example.test"],
+          "build_targets": [{"goos": "linux", "goarch": "amd64"}],
           "required_checks": [{"name": "contract", "app": "github-actions", "workflow_id": 123456789}],
           "fetch": true
         }
@@ -45,6 +47,7 @@
           "branch": "main",
           "roots": ["internal/catalog"],
           "hosts": ["catalog.example.test"],
+          "build_targets": [{"goos": "linux", "goarch": "amd64"}],
           "required_checks": [{"name": "contract", "app": "github-actions", "workflow_id": 123456789}],
           "fetch": true
         },
@@ -55,6 +58,7 @@
           "branch": "main",
           "roots": ["."],
           "hosts": ["catalog.example.test"],
+          "build_targets": [{"goos": "linux", "goarch": "amd64"}],
           "required_checks": [{"name": "contract", "app": "github-actions", "workflow_id": 123456789}],
           "fetch": true
         }

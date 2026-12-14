@@ -182,7 +182,7 @@ func fixtures(t *testing.T, dir string) (Config, Pull) {
 			copyFixture(t, name, repo)
 			initRepo(t, repo)
 		}
-		c.Consumers = append(c.Consumers, Consumer{Consumer: impact.Consumer{
+		c.Consumers = append(c.Consumers, Consumer{BuildTargets: []impact.BuildTarget{{GOOS: "linux", GOARCH: "amd64"}}, Consumer: impact.Consumer{
 			Name: name, Repo: repo, Ref: "main", Roots: []string{"."}, OriginParams: []string{"svixURL"},
 		}})
 	}
