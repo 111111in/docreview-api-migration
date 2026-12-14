@@ -104,7 +104,7 @@ func saveMigration(ctx context.Context, tx *sql.Tx, m *Migration) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE docreview_migrations SET document = $2::jsonb WHERE id = $1", m.ID, string(data))
+	_, err = tx.ExecContext(ctx, "UPDATE docreview_migrations SET document = $2::jsonb, updated_at = now() WHERE id = $1", m.ID, string(data))
 	return err
 }
 

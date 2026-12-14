@@ -37,8 +37,10 @@ func (h handler) intake(w http.ResponseWriter, r *http.Request) {
 	pull := Pull{Repository: config.Provider.GitHub, Number: input.Number}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	current, err := h.worker.github.currentPull(ctx, pull)
+	current, err := h.worker.github.currentPull(context.WithValue(ctx, operatorKey{}, caller(r).name), pull)
 	switch {
+	case errors.Is(err, errLookupLimited):
+		fail(w, err)
 	case hasStatus(err, http.StatusNotFound):
 		http.Error(w, "GitHub PR is missing or inaccessible", http.StatusNotFound)
 	case err != nil:
@@ -64,6 +66,7 @@ type evidenceJob struct {
 	Status        Status        `json:"status"`
 	Revision      string        `json:"revision,omitempty"`
 	Tree          string        `json:"patched_tree,omitempty"`
+	PatchSHA      string        `json:"patch_sha256,omitempty"`
 	Draft         string        `json:"draft_url,omitempty"`
 	DraftRevision string        `json:"draft_revision,omitempty"`
 	Audit         []Audit       `json:"audit"`
@@ -72,13 +75,14 @@ type evidenceJob struct {
 }
 
 type evidenceManifest struct {
-	Version    int           `json:"version"`
-	ID         string        `json:"migration_id"`
-	Pull       Pull          `json:"pull_request"`
-	Created    time.Time     `json:"created_at"`
-	Exported   time.Time     `json:"exported_at"`
-	Jobs       []evidenceJob `json:"jobs"`
-	Retirement *evidenceFile `json:"retirement,omitempty"`
+	Version           int           `json:"version"`
+	ID                string        `json:"migration_id"`
+	Pull              Pull          `json:"pull_request"`
+	Created           time.Time     `json:"created_at"`
+	Exported          time.Time     `json:"exported_at"`
+	EvidenceExpiredAt time.Time     `json:"evidence_expired_at,omitzero"`
+	Jobs              []evidenceJob `json:"jobs"`
+	Retirement        *evidenceFile `json:"retirement,omitempty"`
 }
 
 func (h handler) exportEvidence(w http.ResponseWriter, r *http.Request) {
@@ -115,9 +119,9 @@ func writeEvidence(w io.Writer, m *Migration) (err error) {
 		return &evidenceFile{Path: path, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}, nil
 	}
 	manifest := evidenceManifest{Version: 1, ID: m.ID, Pull: m.Pull, Created: m.Created, Exported: time.Now().UTC(),
-		Jobs: make([]evidenceJob, 0, len(m.Jobs))}
+		EvidenceExpiredAt: m.EvidenceExpiredAt, Jobs: make([]evidenceJob, 0, len(m.Jobs))}
 	for _, job := range m.Jobs {
-		evidence := evidenceJob{Name: job.Name, Status: job.Status, Revision: job.Revision, Tree: job.Tree,
+		evidence := evidenceJob{Name: job.Name, Status: job.Status, Revision: job.Revision, Tree: job.Tree, PatchSHA: job.PatchSHA,
 			Draft: job.DraftURL, DraftRevision: job.DraftRevision, Audit: job.Audit}
 		prefix := "jobs/" + job.Name + "/"
 		if len(job.Report) > 0 {

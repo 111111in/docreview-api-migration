@@ -213,6 +213,9 @@ function drawDetail(migration) {
   if (upstream) controls.append(upstream);
   controls.append(button("下载证据包", () => download("/migrations/" + id + "/evidence", "docreview-" + id + ".zip")));
   header.append(identity, controls);
+  if (migration.evidence_expired_at) {
+    identity.append(element("p", "meta", "历史报告与补丁已按保留期清理。提交、校验值和审核记录仍可查看。"));
+  }
 
   const stats = element("div", "stats");
   for (const [name, count] of [
@@ -348,7 +351,7 @@ function drawJob(id, job) {
   })));
   if (job.checks_url) actions.append(button("下游 CI", inspect(async () => {
     const result = await api(job.checks_url);
-    return [element("h3", "", result.passed ? "必需检查通过" : "必需检查未通过"),
+    return [element("h3", "", result.merged ? "草稿已合并" : result.passed ? "必需检查通过" : "必需检查未通过"),
       element("p", "meta", "下游提交 " + result.revision), readChecks(result.checks)];
   })));
   if (job.audit?.length) actions.append(button("操作记录", inspect(async () => [...job.audit].reverse().map((audit) => {

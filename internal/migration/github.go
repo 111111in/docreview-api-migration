@@ -22,15 +22,18 @@ var (
 )
 
 type github struct {
-	endpoint string
-	token    string
-	client   *http.Client
+	endpoint      string
+	token         string
+	client        *http.Client
+	budget        lookupBudget
+	checkCache    checkCache
+	operatorSlots chan struct{}
 }
 
 func newGitHub(token string) *github {
 	client := &http.Client{Timeout: 30 * time.Second}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &github{endpoint: "https://api.github.com", token: token, client: client}
+	return &github{endpoint: "https://api.github.com", token: token, client: client, operatorSlots: make(chan struct{}, 4)}
 }
 
 type githubError struct {
@@ -48,6 +51,19 @@ func hasStatus(err error, code int) bool {
 }
 
 func (g *github) call(ctx context.Context, method, route string, in, out any) error {
+	if operator, ok := ctx.Value(operatorKey{}).(string); ok {
+		select {
+		case g.operatorSlots <- struct{}{}:
+			defer func() { <-g.operatorSlots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return errLookupLimited
+		}
+		if !g.budget.allow(operator, time.Now()) {
+			return errLookupLimited
+		}
+	}
 	var body io.Reader
 	if in != nil {
 		data, err := json.Marshal(in)

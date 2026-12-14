@@ -33,8 +33,19 @@ GitHub PR → 验签和去重 → 按仓库创建任务
 ### 接入 GitHub
 
 1. 将服务端和下游完整克隆到服务机器，参考 [仓库配置](examples/migration/registry.example.json) 填写仓库、分支、契约路径和扫描范围。开启 `fetch` 后，服务从登记的 GitHub 仓库获取提交。私有仓库需要配置 Git 的非交互式读取凭据。
-2. 为 `DOCREVIEW_WEBHOOK_SECRET` 生成至少 32 个字符的随机密钥。发布草稿需设置 `DOCREVIEW_GITHUB_TOKEN`，令牌需能读取上游 PR，并在登记的下游写入 Contents 和 Pull requests。将 `POST /webhooks/github` 通过 HTTPS 提供给 GitHub，选择 JSON 和 Pull requests 事件，使用同一个 Webhook 密钥。远程访问工作台时，同样通过 HTTPS 反向代理访问服务。[GitHub Webhook 验签](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) · [创建草稿 PR 的接口与权限](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
-3. 生成下面的权限文件，填写已注册的上游仓库。运行 `go run ./cmd/docreview serve -config path/to/registry.json -access out/access.json -state out/migrations`。默认监听 `127.0.0.1:8080`。
+2. 为每个接入 Webhook 的仓库生成独立的随机密钥（至少 32 个字符），并在服务进程中通过独立环境变量提供。在 GitHub 为每个仓库配置对应密钥和同一个 HTTPS 路径 `POST /webhooks/github`。上游选择 Pull requests，下游可选择 Pushes 和 Check runs。发布草稿需设置 `DOCREVIEW_GITHUB_TOKEN`，令牌需能读取上游 PR，并在登记的下游写入 Contents 和 Pull requests。[GitHub Webhook 验签](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) · [创建草稿 PR 的接口与权限](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+3. 生成下面的权限文件和 Webhook 映射文件，填写已注册的仓库。运行 `go run ./cmd/docreview serve -config path/to/registry.json -access out/access.json -webhooks out/webhooks.json -state out/migrations`。默认监听 `127.0.0.1:8080`；远程访问工作台时使用 HTTPS。
+
+`out/webhooks.json` 只填环境变量名。每个上游都需要配置；下游没配置 Webhook 时，由定时退役复查提供兜底。多个服务共享同一个下游时，只登记一次该下游的独立密钥。
+
+~~~json
+{
+  "repositories": {
+    "owner/repo": "DOCREVIEW_WEBHOOK_API",
+    "owner/client": "DOCREVIEW_WEBHOOK_CLIENT"
+  }
+}
+~~~
 
 权限文件只保存随机令牌的 SHA-256。每个用户使用独立令牌，`providers` 授权一个或多个上游及这些迁移所关联的下游证据。`viewer` 可以查看证据，`reviewer` 还可以导入、审批、重试和控制退役跟踪。多实例使用同一份权限文件。修改授权后重启服务。直接监听非环回地址时，须提供 `-tls-cert` 和 `-tls-key`。
 
@@ -56,7 +67,7 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText((Join-Path (Get-Location) 'out/access.json'), $json, [Text.UTF8Encoding]::new($false))
 ~~~
 
-将 `$reviewToken` 安全交给对应用户。离线演示脚本使用 `-local-review`，默认只在环回地址运行，并使用单独生成的临时令牌。该模式无法配置 GitHub 发布令牌。
+将 `$reviewToken` 安全交给对应用户。离线演示脚本使用 `-local-review`，默认只在环回地址运行，并使用单独生成的临时令牌与 `DOCREVIEW_WEBHOOK_SECRET`。该模式无法配置 GitHub 发布令牌。
 
 | HTTP 接口 | 用途 |
 | --- | --- |
@@ -74,11 +85,17 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 | `POST /migrations/{id}/jobs/{job}/approve` | 提交包含 `revision` 和 `patch_sha256` 的 JSON，批准看到的补丁 |
 | `POST /migrations/{id}/jobs/{job}/retry` | 重试单个失败任务。下游分支更新后重新分析并审批 |
 
-以上接口均使用 `Authorization: Bearer <工作台令牌>`。审批会记录身份、下游基准和补丁 SHA-256。发布或恢复草稿时核对获批代码树及其父提交，并记录经验证的草稿提交。若草稿后来被改动，检查返回冲突，需重新审核对应迁移。人工审核任务可能带有部分补丁，供维护者下载参考。
+以上接口均使用 `Authorization: Bearer <工作台令牌>`。审批会记录身份、下游基准和补丁 SHA-256。发布或恢复草稿时核对获批代码树及其父提交，并记录经验证的草稿提交。草稿后来被改动，或目标分支推进后，检查返回冲突，需重新审核对应迁移。人工审核任务可能带有部分补丁，供维护者下载参考。
+
+控制台发起的 GitHub 查询按每个服务实例限制为每个身份每分钟 30 次远端请求、全实例每分钟 120 次，最多同时执行 4 次远端请求。超额返回 HTTP 429。检查结果按仓库、提交和检查策略缓存 15 秒，并合并相同的并发查询。显示绿灯前仍会实时核验草稿和目标分支。
 
 迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
 
 每个上游每小时最多接收 60 个新快照，最多有 64 个已排队或执行中的分析及发布任务，以及 16 个持续跟踪的退役任务。已存在的快照仍可读取，超额新任务返回 HTTP 429。每次分析最多读取 512 个文件与 64 MiB 源码，单文件上限为 8 MiB。Git 文件清单也有 8 MiB 上限。超预算的分析会失败，缩小登记的扫描范围后再重试。
+
+自动 Git 拉取按镜像串行执行。应用拒绝已达 2 GiB 的镜像，并在拉取过程中抽样检查单次增长是否达到 256 MiB。抽样检查允许短时超量；部署时应将镜像放在设有文件系统配额的独立卷上。已超额的镜像由维护者处理。
+
+如需清理历史证据，显式设置 `-evidence-retention 2160h`（90 天）。服务每小时清理超期、已结束且没有活动跟踪的迁移报告和补丁，保留迁移 ID、提交、校验值和审核记录。未审批、失败待重试及跟踪中的迁移保留证据。默认关闭自动清理；启用后，原报告和补丁应从独立备份恢复。
 
 ### 使用 PostgreSQL 运行多个实例
 
@@ -87,8 +104,8 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 在两个终端里分别运行下面的命令。第一条监听 8080，第二条监听 8081。
 
 ~~~powershell
-go run ./cmd/docreview serve -config registry.json -access out/access.json -store postgres -listen 127.0.0.1:8080
-go run ./cmd/docreview serve -config registry.json -access out/access.json -store postgres -listen 127.0.0.1:8081
+go run ./cmd/docreview serve -config registry.json -access out/access.json -webhooks out/webhooks.json -store postgres -listen 127.0.0.1:8080
+go run ./cmd/docreview serve -config registry.json -access out/access.json -webhooks out/webhooks.json -store postgres -listen 127.0.0.1:8081
 ~~~
 
 每条任务领取后持有四分钟租约，执行超时为三分钟。正常退出会释放租约，异常退出后其他实例会接管已过期的任务。结果写入需验证当前租约，退役复查还会验证当前跟踪版本。审批、补丁和审计记录与任务状态一起提交。发布重试沿用现有的确定性分支命名，优先找回已创建的草稿。
@@ -132,10 +149,10 @@ Invoke-RestMethod $watch -Headers $headers
 `serve` 支持在一份注册表里用 `services` 配置多个上游。每个上游独立登记契约、下游仓库、Go 扫描范围和必需检查。共享下游可以在不同服务中配置不同的扫描范围。单上游仍可用原有 `provider` 和 `consumers` 格式。[多上游配置示例](examples/migration/registry.multi.example.json)
 
 ~~~powershell
-go run ./cmd/docreview serve -config registry.json -access out/access.json -retirement-workers 2
+go run ./cmd/docreview serve -config registry.json -access out/access.json -webhooks out/webhooks.json -retirement-workers 2
 ~~~
 
-上游的 Pull requests 与下游的 Pushes、Check runs 事件都发到 `POST /webhooks/github` 并使用同一个验签密钥。推送按登记的仓库和分支路由，CI 完成事件还会匹配任务名与 App。服务只加速已开启的退役跟踪，并合并待执行的复查。每条迁移持久化最近 64 个事件标识，重启后也能识别这些重复事件。复查时仍重新读取目标分支和对应提交的 CI。事件缺失时，定期复查继续运行。[GitHub Webhook 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+上游的 Pull requests 与下游的 Pushes、Check runs 事件都发到 `POST /webhooks/github`，按各仓库的独立密钥验签。推送按登记的仓库和分支路由，CI 完成事件还会匹配任务名与 App。服务只加速已开启的退役跟踪，并合并待执行的复查。每条迁移持久化最近 64 个事件标识，重启后也能识别这些重复事件。复查时仍重新读取目标分支和对应提交的 CI。事件缺失时，定期复查继续运行。[GitHub Webhook 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
 
 退役复查与生成补丁的队列独立运行，默认最多同时执行两条，可通过 `-retirement-workers` 调整。测试包含两个上游和三个下游，其中一个下游被共享。共享 CI 事件会触发两条相关复查，独享分支的推送只触发一条；一个上游响应慢时，另一个仍可以完成。可运行 `go test -v -run TestSharedDownstreamRoutesAcrossServices ./internal/migration` 离线验收。
 

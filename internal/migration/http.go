@@ -24,7 +24,11 @@ func NewRegistryHandler(registry Registry, worker *Worker, secret, reviewerToken
 }
 
 func NewAccessHandler(registry Registry, worker *Worker, secret string, access Access) http.Handler {
-	h := handler{registry: registry, worker: worker, secret: []byte(secret), access: access}
+	return NewScopedHandler(registry, worker, LocalWebhookKey(secret), access)
+}
+
+func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, access Access) http.Handler {
+	h := handler{registry: registry, worker: worker, keys: keys, access: access}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
@@ -48,11 +52,17 @@ func NewAccessHandler(registry Registry, worker *Worker, secret string, access A
 type handler struct {
 	registry Registry
 	worker   *Worker
-	secret   []byte
+	keys     WebhookKeys
 	access   Access
 }
 
 func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
+	prefix, signature, _ := strings.Cut(r.Header.Get("X-Hub-Signature-256"), "=")
+	received, err := hex.DecodeString(signature)
+	if prefix != "sha256" || err != nil || len(received) != sha256.Size {
+		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
+		return
+	}
 	const maxBody = 2 << 20
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
@@ -64,11 +74,19 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid delivery", http.StatusBadRequest)
 		return
 	}
-	prefix, signature, _ := strings.Cut(r.Header.Get("X-Hub-Signature-256"), "=")
-	mac := hmac.New(sha256.New, h.secret)
+	var envelope struct {
+		Repository struct {
+			FullName string `json:"full_name"`
+		}
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		http.Error(w, "invalid GitHub delivery", http.StatusBadRequest)
+		return
+	}
+	secret := h.keys.secret(envelope.Repository.FullName)
+	mac := hmac.New(sha256.New, secret)
 	mac.Write(body)
-	received, err := hex.DecodeString(signature)
-	if len(h.secret) == 0 || prefix != "sha256" || err != nil || !hmac.Equal(mac.Sum(nil), received) {
+	if len(secret) == 0 || !hmac.Equal(mac.Sum(nil), received) {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
 		return
 	}
@@ -85,15 +103,12 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		Action      string
 		Number      int
 		PullRequest githubPull `json:"pull_request"`
-		Repository  struct {
-			FullName string `json:"full_name"`
-		}
 	}
 	if err := json.Unmarshal(body, &event); err != nil {
 		http.Error(w, "invalid pull request payload", http.StatusBadRequest)
 		return
 	}
-	config, registered := h.registry[strings.ToLower(event.Repository.FullName)]
+	config, registered := h.registry[strings.ToLower(envelope.Repository.FullName)]
 	if !registered ||
 		!slices.Contains([]string{"opened", "synchronize", "reopened", "edited"}, event.Action) {
 		w.WriteHeader(http.StatusNoContent)
@@ -172,12 +187,13 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		jobs = append(jobs, v)
 	}
 	sendJSON(w, http.StatusOK, struct {
-		ID            string    `json:"id"`
-		Pull          Pull      `json:"pull_request"`
-		Created       time.Time `json:"created_at"`
-		Jobs          []view    `json:"jobs"`
-		RetirementURL string    `json:"retirement_url"`
-	}{m.ID, m.Pull, m.Created, jobs, "/migrations/" + m.ID + "/retirement"})
+		ID                string    `json:"id"`
+		Pull              Pull      `json:"pull_request"`
+		Created           time.Time `json:"created_at"`
+		Jobs              []view    `json:"jobs"`
+		RetirementURL     string    `json:"retirement_url"`
+		EvidenceExpiredAt time.Time `json:"evidence_expired_at,omitzero"`
+	}{m.ID, m.Pull, m.Created, jobs, "/migrations/" + m.ID + "/retirement", m.EvidenceExpiredAt})
 }
 
 func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
@@ -287,9 +303,9 @@ func (h handler) checks(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	result, err := h.worker.publisher.draftValidation(ctx, job)
+	result, err := h.worker.publisher.draftValidation(context.WithValue(ctx, operatorKey{}, caller(r).name), job)
 	if err != nil {
-		if errors.Is(err, errConflict) {
+		if errors.Is(err, errConflict) || errors.Is(err, errLookupLimited) {
 			fail(w, err)
 		} else {
 			slog.Warn("could not read downstream checks", "job", job.Name, "error", err)
@@ -388,6 +404,9 @@ func fail(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, errAtCapacity):
 		w.Header().Set("Retry-After", "3600")
+		http.Error(w, err.Error(), http.StatusTooManyRequests)
+	case errors.Is(err, errLookupLimited):
+		w.Header().Set("Retry-After", "60")
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 	case errors.Is(err, errPublishUnavailable):
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)

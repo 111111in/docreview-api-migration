@@ -72,13 +72,14 @@ type Job struct {
 }
 
 type Migration struct {
-	ID              string           `json:"id"`
-	Pull            Pull             `json:"pull_request"`
-	Provider        Provider         `json:"provider"`
-	Created         time.Time        `json:"created_at"`
-	Jobs            []Job            `json:"jobs"`
-	Retirement      *RetirementWatch `json:"retirement,omitempty"`
-	retirementLease string
+	ID                string           `json:"id"`
+	Pull              Pull             `json:"pull_request"`
+	Provider          Provider         `json:"provider"`
+	Created           time.Time        `json:"created_at"`
+	Jobs              []Job            `json:"jobs"`
+	Retirement        *RetirementWatch `json:"retirement,omitempty"`
+	EvidenceExpiredAt time.Time        `json:"evidence_expired_at,omitzero"`
+	retirementLease   string
 }
 
 func (j *Job) transition(status Status, note string) {
@@ -109,6 +110,7 @@ type StateStore interface {
 	finishRetirement(*Migration, retirementResult, time.Time, time.Duration) error
 	abandonRetirement(*Migration) error
 	signalRetirements(downstreamSignal, time.Time) (int, error)
+	pruneEvidence(context.Context, time.Time, time.Time, int) (int, error)
 	pollInterval() time.Duration
 }
 

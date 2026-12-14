@@ -107,7 +107,7 @@ func (g *github) gateConsumer(ctx context.Context, scanner *impact.Scanner, targ
 	if target.Fetch {
 		if _, err := source.OpenGit(ctx, target.Repo, revision); err != nil {
 			remote := "https://github.com/" + target.GitHub + ".git"
-			if _, err := git(ctx, target.Repo, "", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", remote, revision); err != nil {
+			if err := fetchMirror(ctx, target.Repo, remote, revision); err != nil {
 				return block("downstream_fetch_failed", err)
 			}
 		}

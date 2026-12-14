@@ -106,7 +106,16 @@ func (g *github) draftValidation(ctx context.Context, j *Job) (DraftValidation, 
 	if err := g.verifyDraftHead(ctx, repo, first.Head.SHA, j); err != nil {
 		return result, err
 	}
-	checks, err := g.requiredChecks(ctx, repo, first.Head.SHA, j.Target.Checks)
+	if first.Merged {
+		return DraftValidation{URL: j.DraftURL, State: first.State, Merged: true, Revision: first.Head.SHA}, nil
+	}
+	if first.State != "open" {
+		return result, errConflict
+	}
+	if err := g.validateDraftBase(ctx, repo, j); err != nil {
+		return result, err
+	}
+	checks, err := g.draftCheckRuns(ctx, repo, first.Head.SHA, j.Target.Checks)
 	if err != nil {
 		return result, err
 	}
@@ -114,14 +123,27 @@ func (g *github) draftValidation(ctx context.Context, j *Job) (DraftValidation, 
 	if err := g.call(ctx, http.MethodGet, route, nil, &current); err != nil {
 		return result, err
 	}
-	if current.Head.SHA != first.Head.SHA || current.Base.Ref != first.Base.Ref ||
-		current.State != first.State || current.Merged != first.Merged || current.State == "closed" && !current.Merged {
+	if current.Head.SHA != first.Head.SHA || current.Base.Ref != first.Base.Ref || current.Base.SHA != first.Base.SHA ||
+		current.State != first.State || current.Merged != first.Merged {
 		return result, errConflict
+	}
+	if err := g.validateDraftBase(ctx, repo, j); err != nil {
+		return result, err
 	}
 	return DraftValidation{URL: j.DraftURL, State: current.State, Draft: current.Draft, Merged: current.Merged,
 		Revision: first.Head.SHA, Checks: checks, Passed: allPassed(checks)}, nil
 }
 
+func (g *github) validateDraftBase(ctx context.Context, repo string, j *Job) error {
+	revision, err := g.branchRevision(ctx, repo, j.Target.Branch)
+	if err != nil {
+		return err
+	}
+	if revision != j.Revision {
+		return fmt.Errorf("downstream base has advanced since approval: %w", errConflict)
+	}
+	return nil
+}
 func allPassed(checks []CheckResult) bool {
 	if len(checks) == 0 {
 		return false

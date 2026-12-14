@@ -28,10 +28,18 @@ type Worker struct {
 	github             *github
 	retirementInterval time.Duration
 	retirementWorkers  int
+	evidenceRetention  time.Duration
 	wake               chan struct{}
 	retirementWake     chan struct{}
 }
 
+func (w *Worker) SetEvidenceRetention(retention time.Duration) error {
+	if retention < 0 || retention > 0 && retention < 24*time.Hour {
+		return fmt.Errorf("evidence retention must be zero or at least 24 hours")
+	}
+	w.evidenceRetention = retention
+	return nil
+}
 func NewWorker(store StateStore, options review.Options, githubToken string) *Worker {
 	g := newGitHub(githubToken)
 	w := &Worker{store: store, options: options, github: g, retirementInterval: time.Minute, retirementWorkers: 2,
@@ -59,12 +67,22 @@ func (w *Worker) notifyRetirements() {
 func (w *Worker) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan error, 2)
+	workerCount := 2
+	if w.evidenceRetention > 0 {
+		workerCount++
+	}
+	done := make(chan error, workerCount)
 	go func() { done <- w.runJobs(ctx) }()
 	go func() { done <- w.runRetirements(ctx) }()
+	if w.evidenceRetention > 0 {
+		go func() { done <- w.runRetention(ctx) }()
+	}
 	first := <-done
 	cancel()
-	return errors.Join(first, <-done)
+	for i := 1; i < workerCount; i++ {
+		first = errors.Join(first, <-done)
+	}
+	return first
 }
 
 func (w *Worker) runJobs(ctx context.Context) error {

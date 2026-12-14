@@ -15,11 +15,12 @@ import (
 )
 
 type migrationSummary struct {
-	ID         string          `json:"id"`
-	Pull       Pull            `json:"pull_request"`
-	Created    time.Time       `json:"created_at"`
-	Jobs       map[Status]int  `json:"job_counts"`
-	Retirement RetirementState `json:"retirement_state,omitempty"`
+	ID               string          `json:"id"`
+	Pull             Pull            `json:"pull_request"`
+	Created          time.Time       `json:"created_at"`
+	Jobs             map[Status]int  `json:"job_counts"`
+	Retirement       RetirementState `json:"retirement_state,omitempty"`
+	evidenceEligible time.Time
 }
 
 func summarizeMigration(m *Migration) migrationSummary {
@@ -30,6 +31,7 @@ func summarizeMigration(m *Migration) migrationSummary {
 	if m.Retirement != nil {
 		summary.Retirement = m.Retirement.State
 	}
+	summary.evidenceEligible = evidenceEligibleAt(m)
 	return summary
 }
 

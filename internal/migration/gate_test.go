@@ -135,15 +135,18 @@ func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 func TestDraftChecksRequireApprovedHead(t *testing.T) {
 	old, newHead := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	parent, tree := strings.Repeat("c", 40), strings.Repeat("d", 40)
-	head, tested := old, ""
-	var moveDuringLookup bool
+	head, tested, base := old, "", parent
+	var moveDuringLookup, moveBaseDuringLookup bool
 	job := &Job{Target: &Consumer{GitHub: "demo/client", Branch: "main",
 		Checks: []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}},
 		DraftURL: "https://github.com/demo/client/pull/17", Revision: parent, Tree: tree, DraftRevision: old}
 	g := newGitHub("test")
 	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/pulls/17") {
-			return jsonResponse(t, githubPull{State: "open", Draft: true, Head: githubRef{SHA: head}, Base: githubRef{Ref: "main"}}), nil
+			return jsonResponse(t, githubPull{State: "open", Draft: true, Head: githubRef{SHA: head}, Base: githubRef{Ref: "main", SHA: parent}}), nil
+		}
+		if r.URL.Path == "/repos/demo/client/git/ref/heads/main" {
+			return jsonResponse(t, map[string]githubRef{"object": {SHA: base}}), nil
 		}
 		if r.URL.Path == "/repos/demo/client/git/commits/"+head {
 			return jsonResponse(t, map[string]any{"tree": githubRef{SHA: tree}, "parents": []githubRef{{SHA: parent}}}), nil
@@ -152,6 +155,9 @@ func TestDraftChecksRequireApprovedHead(t *testing.T) {
 			response := checkResponse(t, head, tested)
 			if moveDuringLookup {
 				head = newHead
+			}
+			if moveBaseDuringLookup {
+				base = newHead
 			}
 			return response, nil
 		}
@@ -167,6 +173,15 @@ func TestDraftChecksRequireApprovedHead(t *testing.T) {
 	check(old, false)
 	tested = old
 	check(old, true)
+	base = newHead
+	if _, err := g.draftValidation(t.Context(), job); !errors.Is(err, errConflict) {
+		t.Fatalf("old green check on an advanced base must not pass: %v", err)
+	}
+	base, moveBaseDuringLookup = parent, true
+	if _, err := g.draftValidation(t.Context(), job); !errors.Is(err, errConflict) {
+		t.Fatalf("base movement during CI lookup should return conflict: %v", err)
+	}
+	base, moveBaseDuringLookup = parent, false
 	head = newHead
 	tested = newHead
 	if _, err := g.draftValidation(t.Context(), job); !errors.Is(err, errConflict) {
