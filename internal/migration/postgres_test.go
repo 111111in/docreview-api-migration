@@ -68,7 +68,7 @@ func postgresFixture(number int) (Pull, Config) {
 	return Pull{Repository: provider.GitHub, Number: number, Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40)},
 		Config{Provider: provider, Consumers: []Consumer{{
 			Consumer: impact.Consumer{Name: "client", Repo: ".", Ref: "main", Roots: []string{"."}, Hosts: []string{"api.example.test"}},
-			GitHub:   "example/client", Branch: "main", Checks: []RequiredCheck{{Name: "contract", App: "github-actions"}},
+			GitHub:   "example/client", Branch: "main", Checks: []RequiredCheck{{Name: "contract", App: "fixture-ci"}},
 		}}}
 }
 

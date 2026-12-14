@@ -237,6 +237,10 @@ func (s *state) link(ctx context.Context, ex document.Example) (key, matchedBy, 
 
 func (s *state) check(ctx context.Context, ex document.Example, original string) (*edit, error) {
 	key, matchedBy, evidence := s.link(ctx, ex)
+	modelOnly := matchedBy == "model_tool"
+	if modelOnly {
+		s.report.Warnings = append(s.report.Warnings, fmt.Sprintf("%s:%d: model-only endpoint association requires independent review", ex.File, ex.Line))
+	}
 	if len(s.changes[key]) == 0 {
 		return nil, nil
 	}
@@ -265,7 +269,7 @@ func (s *state) check(ctx context.Context, ex document.Example, original string)
 		BeforeValid: true, HeadValid: headValid, Repair: "manual_review",
 	}
 	next := maps.Clone(ex.Body)
-	canRepair := true
+	canRepair := !modelOnly
 	for _, change := range s.changes[key] {
 		value, present := ex.Body[change.Field]
 		switch change.Kind {

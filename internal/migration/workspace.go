@@ -91,7 +91,15 @@ func (h handler) exportEvidence(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	for _, job := range m.Jobs {
+	if err := h.worker.checkPolicy(m); err != nil {
+		fail(w, err)
+		return
+	}
+	for i := range m.Jobs {
+		job := &m.Jobs[i]
+		if modelReviewRequired(job) {
+			job.Patch = ""
+		}
 		if !namePattern.MatchString(job.Name) || job.Patch != "" && job.Tree != "" &&
 			fmt.Sprintf("%x", sha256.Sum256([]byte(job.Patch))) != job.PatchSHA {
 			fail(w, errors.New("invalid stored evidence for job "+job.Name))

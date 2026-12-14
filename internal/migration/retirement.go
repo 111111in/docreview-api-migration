@@ -263,6 +263,9 @@ func (s *Store) abandonRetirement(m *Migration) error {
 }
 
 func (w *Worker) evaluateRetirement(ctx context.Context, m *Migration) retirementResult {
+	if err := w.checkPolicy(m); err != nil {
+		return retirementResult{state: RetirementSuperseded, reason: "repository_policy_changed"}
+	}
 	if w.github.token == "" {
 		return retirementResult{state: RetirementUnavailable, reason: "github_token_missing"}
 	}

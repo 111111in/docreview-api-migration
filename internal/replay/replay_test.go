@@ -124,7 +124,7 @@ func (fn resolveFunc) Resolve(ctx context.Context, in model.Input) (model.Decisi
 	return fn(ctx, in)
 }
 
-func TestAmbiguousCaseReachesModelAndStillValidatesRepair(t *testing.T) {
+func TestAmbiguousCaseReachesModelAndRequiresReview(t *testing.T) {
 	suite, err := Load(filepath.Join("..", "..", "examples", "replay", "cases.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +152,9 @@ func TestAmbiguousCaseReachesModelAndStillValidatesRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	local, simulated := result.Modes[0], result.Modes[1]
-	if local.FN != 1 || simulated.TP != 1 || simulated.CorrectRepairs != 1 || simulated.ModelRequests != 2 {
+	if local.FN != 1 || simulated.TP != 1 || simulated.CorrectRepairs != 0 ||
+		simulated.WrongRepairs != 0 || simulated.UnexpectedEdits != 0 || simulated.ModelRequests != 2 ||
+		len(simulated.Details) != 1 || len(simulated.Details[0].MissedRepairs) != 1 || len(simulated.Details[0].Warnings) != 1 {
 		t.Fatalf("unexpected replay metrics: %+v", result.Modes)
 	}
 }

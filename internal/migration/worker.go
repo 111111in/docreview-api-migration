@@ -26,6 +26,7 @@ type Worker struct {
 	options            review.Options
 	publisher          publisher
 	github             *github
+	registry           Registry
 	retirementInterval time.Duration
 	retirementWorkers  int
 	evidenceRetention  time.Duration
@@ -40,10 +41,13 @@ func (w *Worker) SetEvidenceRetention(retention time.Duration) error {
 	w.evidenceRetention = retention
 	return nil
 }
-func NewWorker(store StateStore, options review.Options, githubToken string) *Worker {
+func NewWorker(store StateStore, options review.Options, githubToken string, registry ...Registry) *Worker {
 	g := newGitHub(githubToken)
 	w := &Worker{store: store, options: options, github: g, retirementInterval: time.Minute, retirementWorkers: 2,
 		wake: make(chan struct{}, 1), retirementWake: make(chan struct{}, 1)}
+	if len(registry) > 0 {
+		w.registry = registry[0]
+	}
 	if githubToken != "" {
 		w.publisher = g
 	}
@@ -106,7 +110,9 @@ func (w *Worker) runJobs(ctx context.Context) error {
 		}
 		if err != nil {
 			failure := Failed
-			if j.Status == Publishing {
+			if errors.Is(err, errPolicyChanged) {
+				failure = Superseded
+			} else if j.Status == Publishing {
 				failure = PublishFailed
 				switch {
 				case errors.Is(err, errStale):
@@ -116,7 +122,11 @@ func (w *Worker) runJobs(ctx context.Context) error {
 				}
 			}
 			j.Error = err.Error()
-			j.transition(failure, "")
+			note := ""
+			if errors.Is(err, errPolicyChanged) {
+				note = errPolicyChanged.Error()
+			}
+			j.transition(failure, note)
 			slog.Warn("migration job failed", "migration", m.ID, "job", j.Name, "status", failure, "error", err)
 		}
 		if err := w.store.editClaimed(m.ID, j, func(stored *Job) error {
@@ -148,6 +158,9 @@ func waitForWork(ctx context.Context, wake <-chan struct{}, poll time.Duration) 
 }
 
 func (w *Worker) process(ctx context.Context, m *Migration, j *Job) error {
+	if err := w.checkPolicy(m); err != nil {
+		return err
+	}
 	if j.Status == Publishing {
 		if w.publisher == nil {
 			return fmt.Errorf("DOCREVIEW_GITHUB_TOKEN is required to publish this draft")

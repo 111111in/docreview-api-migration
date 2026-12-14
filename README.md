@@ -87,6 +87,8 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 
 以上接口均使用 `Authorization: Bearer <工作台令牌>`。审批会记录身份、下游基准和补丁 SHA-256。发布或恢复草稿时核对获批代码树及其父提交，并记录经验证的草稿提交。草稿后来被改动，或目标分支推进后，检查返回冲突，需重新审核对应迁移。人工审核任务可能带有部分补丁，供维护者下载参考。
 
+修改注册表后，先停掉所有使用旧注册表的实例，再用新配置启动。执行、审批、重试、下载产物、查看草稿 CI 和退役复查都会核对当前注册策略。策略变更后，旧迁移保留状态和审核记录；重新导入同一个 PR 会按新策略创建独立快照并重新审批。撤掉 GitHub 凭据的仓库权限可同时阻断仍在运行的旧实例向该仓库写入。
+
 控制台发起的 GitHub 查询按每个服务实例限制为每个身份每分钟 30 次远端请求、全实例每分钟 120 次，最多同时执行 4 次远端请求。超额返回 HTTP 429。检查结果按仓库、提交和检查策略缓存 15 秒，并合并相同的并发查询。显示绿灯前仍会实时核验草稿和目标分支。
 
 迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
@@ -118,7 +120,7 @@ PostgreSQL 集成测试使用独立测试库。将 `DOCREVIEW_TEST_POSTGRES_DSN`
 
 分阶段迁移时，先发布同时接受旧键和新键的 API，再为旧键加上显式替代字段标注。示例中的 `event_types` 标注了 `x-docreview-replaced-by: eventTypes`。删除旧键的 PR 可以触发迁移补丁，同时等待所有已登记的下游迁完。自动改名要求两键在兼容版本里共存，且声明的字段结构在退役前后相同。[兼容契约示例](examples/migration/openapi-compatible.yaml)
 
-在每个下游配置 `github`、`branch` 和 `required_checks`。检查使用 GitHub 上的任务名和 App slug。例如 `{"name":"consumer-contract","app":"github-actions"}`。下游测试应验证迁移前后的业务行为，并在草稿 PR 和目标分支上都运行。草稿的 `/checks` 只认获批的提交，退役门禁使用下游目标分支的当前提交。
+在每个下游配置 `github`、`branch` 和 `required_checks`。GitHub Actions 检查必须登记真实的数字工作流 ID 和任务名，例如 `{"name":"consumer-contract","app":"github-actions","workflow_id":123456789}`。服务核对同仓库、同提交上指定工作流的最新运行和该次运行的作业。为 GitHub 令牌授予对应下游的 Actions 读取权限。其他 GitHub App 仍按任务名和 App slug 检查，需要 Checks 读取权限。下游测试应验证迁移前后的业务行为，并在草稿 PR 和目标分支上都运行。草稿的 `/checks` 只认获批的提交，退役门禁使用下游目标分支的当前提交。[GitHub 工作流运行 API](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow)
 
 ~~~powershell
 go build -o dist/docreview.exe ./cmd/docreview
@@ -231,7 +233,7 @@ Markdown 请求提取 → 接口关联 → 双版本契约检查
 go run ./cmd/docreview replay -mode links,model -llm-budget 4 -out out/model
 ~~~
 
-默认演示与 PR 工作流使用 `links`。模型模式会将文档片段交给同一主机上受信任的模型服务，连接限于环回地址，并禁用 HTTP 代理和重定向。用本地 Ollama 时，可传 `-llm-url http://127.0.0.1:11434/v1/chat/completions -llm-model qwen2.5:7b`。已有模拟响应测试和一次真实 Qwen2.5 7B 工具调用评测。[Ollama Chat Completions 兼容接口](https://docs.ollama.com/api/openai-compatibility)
+默认演示与 PR 工作流使用 `links`。模型模式会将文档片段交给同一主机上受信任的模型服务，连接限于环回地址，并禁用 HTTP 代理和重定向。仅由模型确定的接口关联会记录候选及证据，生成的发现进入人工核对，只有具备独立关联证据的示例才会生成补丁。用本地 Ollama 时，可传 `-llm-url http://127.0.0.1:11434/v1/chat/completions -llm-model qwen2.5:7b`。[Ollama Chat Completions 兼容接口](https://docs.ollama.com/api/openai-compatibility)
 
 ## 评测与复盘
 

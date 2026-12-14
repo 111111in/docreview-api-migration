@@ -21,7 +21,15 @@ func (c CheckResult) passed() bool { return c.Status == "completed" && c.Conclus
 
 func (g *github) requiredChecks(ctx context.Context, repo, revision string, requirements []RequiredCheck) ([]CheckResult, error) {
 	checks := make([]CheckResult, 0, len(requirements))
+	workflows, err := g.workflowChecks(ctx, repo, revision, requirements)
+	if err != nil {
+		return checks, err
+	}
 	for _, required := range requirements {
+		if check, ok := workflows[required]; ok {
+			checks = append(checks, check)
+			continue
+		}
 		check, err := g.latestCheck(ctx, repo, revision, required)
 		if err != nil {
 			return checks, err
@@ -32,6 +40,10 @@ func (g *github) requiredChecks(ctx context.Context, repo, revision string, requ
 }
 
 func (g *github) latestCheck(ctx context.Context, repo, revision string, required RequiredCheck) (CheckResult, error) {
+	if strings.EqualFold(required.App, "github-actions") {
+		checks, err := g.workflowChecks(ctx, repo, revision, []RequiredCheck{required})
+		return checks[required], err
+	}
 	result := CheckResult{RequiredCheck: required, Status: "missing"}
 	const pageSize = 100
 	for page := 1; page <= 10; page++ {

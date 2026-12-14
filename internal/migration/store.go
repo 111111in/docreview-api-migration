@@ -34,14 +34,18 @@ const (
 )
 
 type Pull struct {
-	Repository string `json:"repository"`
-	Number     int    `json:"number"`
-	Base       string `json:"base"`
-	Head       string `json:"head"`
+	Repository    string `json:"repository"`
+	Number        int    `json:"number"`
+	Base          string `json:"base"`
+	Head          string `json:"head"`
+	PolicyVersion string `json:"policy_version,omitempty"`
 }
 
 func (p Pull) id() string {
 	data := fmt.Sprintf("%s/%d/%s/%s", strings.ToLower(p.Repository), p.Number, p.Base, p.Head)
+	if p.PolicyVersion != "" {
+		data += "/" + p.PolicyVersion
+	}
 	sum := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(sum[:])
 }

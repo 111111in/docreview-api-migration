@@ -100,7 +100,7 @@ func serveMigrations(ctx context.Context, args []string) error {
 		return err
 	}
 	defer store.Close()
-	worker := migration.NewWorker(store, options, os.Getenv("DOCREVIEW_GITHUB_TOKEN"))
+	worker := migration.NewWorker(store, options, os.Getenv("DOCREVIEW_GITHUB_TOKEN"), registry)
 	if err := worker.SetEvidenceRetention(*evidenceRetention); err != nil {
 		return err
 	}

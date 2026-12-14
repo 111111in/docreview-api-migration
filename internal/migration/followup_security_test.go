@@ -86,7 +86,7 @@ func TestLookupBudgetAndCheckCoalescing(t *testing.T) {
 		calls.Add(1)
 		return checkResponse(t, ref, ref), nil
 	})
-	rules := []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}
+	rules := []RequiredCheck{{Name: "consumer-contract", App: "fixture-ci"}}
 	var group sync.WaitGroup
 	for _, user := range []string{"alice", "bob"} {
 		group.Go(func() {

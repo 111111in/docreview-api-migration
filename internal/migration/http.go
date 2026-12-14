@@ -124,6 +124,11 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) enqueue(w http.ResponseWriter, p Pull, config Config, actor string) {
+	p, err := h.bindPolicy(p, config)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	id, created, err := h.worker.store.enqueue(p, config, actor)
 	if err != nil {
 		fail(w, err)
@@ -170,18 +175,28 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		Audit           []Audit `json:"audit"`
 	}
 	jobs := make([]view, 0, len(m.Jobs))
+	policyErr := h.worker.checkPolicy(m)
 	for _, job := range m.Jobs {
 		v := view{Name: job.Name, Status: job.Status, Revision: job.Revision, PatchSHA: job.PatchSHA, PatchedTree: job.Tree,
 			Draft: job.DraftURL, DraftRevision: job.DraftRevision, Attempts: job.Attempts,
 			PublishAttempts: job.PublishAttempts, Error: statusReason(job.Status), Audit: job.Audit}
+		if job.Error == errPolicyChanged.Error() {
+			v.Error = job.Error
+		}
+		if job.Status == Ready && modelReviewRequired(&job) {
+			v.Status, v.Error = Manual, "document association needs independent evidence before approval"
+		}
+		if errors.Is(policyErr, errPolicyChanged) {
+			v.Status, v.Error = Superseded, policyErr.Error()
+		}
 		path := "/migrations/" + m.ID + "/jobs/" + job.Name
-		if len(job.Report) > 0 {
+		if policyErr == nil && len(job.Report) > 0 {
 			v.Report = path + "/report"
 		}
-		if job.Patch != "" && job.Tree != "" {
+		if policyErr == nil && job.Patch != "" && job.Tree != "" && !modelReviewRequired(&job) {
 			v.Patch = path + "/patch"
 		}
-		if job.DraftURL != "" && job.Target != nil && len(job.Target.Checks) > 0 {
+		if policyErr == nil && job.DraftURL != "" && job.Target != nil && len(job.Target.Checks) > 0 {
 			v.Checks = path + "/checks"
 		}
 		jobs = append(jobs, v)
@@ -206,15 +221,26 @@ func (h handler) retirement(w http.ResponseWriter, r *http.Request) {
 		fail(w, errNotFound)
 		return
 	}
+	if errors.Is(h.worker.checkPolicy(m), errPolicyChanged) {
+		sendJSON(w, http.StatusOK, &RetirementWatch{State: RetirementSuperseded, Reason: "repository_policy_changed"})
+		return
+	}
 	sendJSON(w, http.StatusOK, m.Retirement)
 }
 
 func (h handler) scheduleRetirement(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.migration(r); err != nil {
+	m, err := h.migration(r)
+	if err != nil {
 		fail(w, err)
 		return
 	}
 	enable := r.Method == http.MethodPost
+	if enable {
+		if err := h.worker.checkPolicy(m); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	if enable && h.worker.github.token == "" {
 		http.Error(w, "retirement tracking needs DOCREVIEW_GITHUB_TOKEN", http.StatusServiceUnavailable)
 		return
@@ -251,16 +277,8 @@ func statusReason(status Status) string {
 	}
 }
 
-func (h handler) job(r *http.Request) (*Job, error) {
-	m, err := h.migration(r)
-	if err != nil {
-		return nil, err
-	}
-	return m.job(r.PathValue("job"))
-}
-
 func (h handler) patch(w http.ResponseWriter, r *http.Request) {
-	job, err := h.job(r)
+	job, err := h.policyJob(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -269,13 +287,17 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request) {
 		fail(w, errNotFound)
 		return
 	}
+	if modelReviewRequired(job) {
+		http.Error(w, "document association needs independent evidence before exposing a patch", http.StatusConflict)
+		return
+	}
 	w.Header().Set("Content-Type", "text/x-diff; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment; filename="+job.Name+".patch")
 	io.WriteString(w, job.Patch)
 }
 
 func (h handler) report(w http.ResponseWriter, r *http.Request) {
-	job, err := h.job(r)
+	job, err := h.policyJob(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -288,7 +310,7 @@ func (h handler) report(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) checks(w http.ResponseWriter, r *http.Request) {
-	job, err := h.job(r)
+	job, err := h.policyJob(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -317,8 +339,13 @@ func (h handler) checks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) approve(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.migration(r); err != nil {
+	job, err := h.policyJob(r)
+	if err != nil {
 		fail(w, err)
+		return
+	}
+	if modelReviewRequired(job) {
+		http.Error(w, "document association needs independent evidence before approval", http.StatusConflict)
 		return
 	}
 	var request struct {
@@ -331,7 +358,10 @@ func (h handler) approve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "approval requires revision and patch_sha256", http.StatusBadRequest)
 		return
 	}
-	err := h.worker.store.edit(r.PathValue("id"), r.PathValue("job"), func(job *Job) error {
+	err = h.worker.store.edit(r.PathValue("id"), r.PathValue("job"), func(job *Job) error {
+		if modelReviewRequired(job) {
+			return errConflict
+		}
 		if job.Revision != request.Revision || job.PatchSHA != request.PatchSHA {
 			return errConflict
 		}
@@ -358,7 +388,7 @@ func (h handler) approve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) retry(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.migration(r); err != nil {
+	if _, err := h.policyJob(r); err != nil {
 		fail(w, err)
 		return
 	}
@@ -383,6 +413,17 @@ func (h handler) retry(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	h.actionResult(w, err)
+}
+
+func (h handler) policyJob(r *http.Request) (*Job, error) {
+	m, err := h.migration(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.worker.checkPolicy(m); err != nil {
+		return nil, err
+	}
+	return m.job(r.PathValue("job"))
 }
 
 func (h handler) actionResult(w http.ResponseWriter, err error) {

@@ -23,7 +23,7 @@ func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 	for i := range config.Consumers {
 		target := &config.Consumers[i]
 		target.GitHub, target.Branch = "example/"+target.Name, "main"
-		target.Checks = []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}
+		target.Checks = []RequiredCheck{{Name: "consumer-contract", App: "fixture-ci"}}
 	}
 	provider := config.Provider.Repo
 	strict := readFixtureFile(t, filepath.Join(provider, "openapi.yaml"))
@@ -138,7 +138,7 @@ func TestDraftChecksRequireApprovedHead(t *testing.T) {
 	head, tested, base := old, "", parent
 	var moveDuringLookup, moveBaseDuringLookup bool
 	job := &Job{Target: &Consumer{GitHub: "demo/client", Branch: "main",
-		Checks: []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}},
+		Checks: []RequiredCheck{{Name: "consumer-contract", App: "fixture-ci"}}},
 		DraftURL: "https://github.com/demo/client/pull/17", Revision: parent, Tree: tree, DraftRevision: old}
 	g := newGitHub("test")
 	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
@@ -201,7 +201,7 @@ func checkResponse(t *testing.T, revision, passing string) *http.Response {
 			"status": "completed", "conclusion": "success", "app": map[string]string{"slug": app}}
 	}
 	return jsonResponse(t, map[string]any{"total_count": 2, "check_runs": []any{
-		run(1, passing, "github-actions"),
+		run(1, passing, "fixture-ci"),
 		run(2, revision, "unregistered-app"),
 	}})
 }

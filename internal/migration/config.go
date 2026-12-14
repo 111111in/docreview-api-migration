@@ -38,8 +38,9 @@ type Consumer struct {
 }
 
 type RequiredCheck struct {
-	Name string `json:"name"`
-	App  string `json:"app"`
+	Name       string `json:"name"`
+	App        string `json:"app"`
+	WorkflowID int64  `json:"workflow_id,omitempty"`
 }
 
 var (
@@ -183,6 +184,13 @@ func validateChecks(checks []RequiredCheck) error {
 		if strings.TrimSpace(check.Name) == "" || len(check.Name) > 128 ||
 			strings.ContainsAny(check.Name, "\r\n\t") || !namePattern.MatchString(check.App) || seen[check] {
 			return fmt.Errorf("required checks need a unique name and GitHub App slug")
+		}
+		if strings.EqualFold(check.App, "github-actions") {
+			if check.App != "github-actions" || check.WorkflowID <= 0 {
+				return fmt.Errorf("GitHub Actions check %q requires a positive workflow_id and app github-actions", check.Name)
+			}
+		} else if check.WorkflowID != 0 {
+			return fmt.Errorf("workflow_id is only supported for GitHub Actions checks")
 		}
 		seen[check] = true
 	}

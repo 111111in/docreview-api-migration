@@ -3,6 +3,7 @@ package migration
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +55,7 @@ func (g *github) draftCheckRuns(ctx context.Context, repo, revision string, rule
 	var key strings.Builder
 	key.WriteString(repo + "\x00" + revision)
 	for _, rule := range rules {
-		key.WriteString("\x00" + rule.Name + "\x00" + rule.App)
+		key.WriteString("\x00" + rule.Name + "\x00" + rule.App + "\x00" + strconv.FormatInt(rule.WorkflowID, 10))
 	}
 	id := key.String()
 	cache := &g.checkCache
