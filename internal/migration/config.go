@@ -31,15 +31,17 @@ type Provider struct {
 
 type Consumer struct {
 	impact.Consumer
-	GitHub string          `json:"github,omitempty"`
-	Branch string          `json:"branch,omitempty"`
-	Fetch  bool            `json:"fetch,omitempty"`
-	Checks []RequiredCheck `json:"required_checks,omitempty"`
+	GitHub       string               `json:"github,omitempty"`
+	Branch       string               `json:"branch,omitempty"`
+	Fetch        bool                 `json:"fetch,omitempty"`
+	Checks       []RequiredCheck      `json:"required_checks,omitempty"`
+	BuildTargets []impact.BuildTarget `json:"build_targets,omitempty"`
 }
 
 type RequiredCheck struct {
-	Name string `json:"name"`
-	App  string `json:"app"`
+	Name       string `json:"name"`
+	App        string `json:"app"`
+	WorkflowID int64  `json:"workflow_id,omitempty"`
 }
 
 var (
@@ -142,6 +144,9 @@ func (c Config) validate() error {
 	if !validSlug(c.Provider.GitHub) || c.Provider.Repo == "" || c.Provider.Spec == "" || len(c.Consumers) == 0 {
 		return fmt.Errorf("provider github, repo, and spec plus at least one consumer are required")
 	}
+	if len(c.Consumers) > 32 {
+		return fmt.Errorf("at most 32 consumers can be registered per upstream")
+	}
 	names := map[string]bool{"provider-docs": true}
 	targets := make(map[string]bool)
 	for _, target := range c.Consumers {
@@ -167,6 +172,14 @@ func (c Config) validate() error {
 		if err := validateChecks(target.Checks); err != nil {
 			return fmt.Errorf("consumer %q: %w", target.Name, err)
 		}
+		if len(target.BuildTargets) > 8 {
+			return fmt.Errorf("consumer %q has more than eight Go build targets", target.Name)
+		}
+		for _, build := range target.BuildTargets {
+			if err := build.Validate(); err != nil {
+				return fmt.Errorf("consumer %q: %w", target.Name, err)
+			}
+		}
 	}
 	return nil
 }
@@ -180,6 +193,13 @@ func validateChecks(checks []RequiredCheck) error {
 		if strings.TrimSpace(check.Name) == "" || len(check.Name) > 128 ||
 			strings.ContainsAny(check.Name, "\r\n\t") || !namePattern.MatchString(check.App) || seen[check] {
 			return fmt.Errorf("required checks need a unique name and GitHub App slug")
+		}
+		if strings.EqualFold(check.App, "github-actions") {
+			if check.App != "github-actions" || check.WorkflowID <= 0 {
+				return fmt.Errorf("GitHub Actions check %q requires a positive workflow_id and app github-actions", check.Name)
+			}
+		} else if check.WorkflowID != 0 {
+			return fmt.Errorf("workflow_id is only supported for GitHub Actions checks")
 		}
 		seen[check] = true
 	}

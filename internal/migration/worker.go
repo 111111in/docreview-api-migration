@@ -13,6 +13,7 @@ import (
 
 	"docreview/internal/impact"
 	"docreview/internal/review"
+	"docreview/internal/source"
 )
 
 type publisher interface {
@@ -25,16 +26,28 @@ type Worker struct {
 	options            review.Options
 	publisher          publisher
 	github             *github
+	registry           Registry
 	retirementInterval time.Duration
 	retirementWorkers  int
+	evidenceRetention  time.Duration
 	wake               chan struct{}
 	retirementWake     chan struct{}
 }
 
-func NewWorker(store StateStore, options review.Options, githubToken string) *Worker {
+func (w *Worker) SetEvidenceRetention(retention time.Duration) error {
+	if retention < 0 || retention > 0 && retention < 24*time.Hour {
+		return fmt.Errorf("evidence retention must be zero or at least 24 hours")
+	}
+	w.evidenceRetention = retention
+	return nil
+}
+func NewWorker(store StateStore, options review.Options, githubToken string, registry ...Registry) *Worker {
 	g := newGitHub(githubToken)
 	w := &Worker{store: store, options: options, github: g, retirementInterval: time.Minute, retirementWorkers: 2,
 		wake: make(chan struct{}, 1), retirementWake: make(chan struct{}, 1)}
+	if len(registry) > 0 {
+		w.registry = registry[0]
+	}
 	if githubToken != "" {
 		w.publisher = g
 	}
@@ -58,12 +71,22 @@ func (w *Worker) notifyRetirements() {
 func (w *Worker) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan error, 2)
+	workerCount := 2
+	if w.evidenceRetention > 0 {
+		workerCount++
+	}
+	done := make(chan error, workerCount)
 	go func() { done <- w.runJobs(ctx) }()
 	go func() { done <- w.runRetirements(ctx) }()
+	if w.evidenceRetention > 0 {
+		go func() { done <- w.runRetention(ctx) }()
+	}
 	first := <-done
 	cancel()
-	return errors.Join(first, <-done)
+	for i := 1; i < workerCount; i++ {
+		first = errors.Join(first, <-done)
+	}
+	return first
 }
 
 func (w *Worker) runJobs(ctx context.Context) error {
@@ -87,7 +110,9 @@ func (w *Worker) runJobs(ctx context.Context) error {
 		}
 		if err != nil {
 			failure := Failed
-			if j.Status == Publishing {
+			if errors.Is(err, errPolicyChanged) {
+				failure = Superseded
+			} else if j.Status == Publishing {
 				failure = PublishFailed
 				switch {
 				case errors.Is(err, errStale):
@@ -97,13 +122,15 @@ func (w *Worker) runJobs(ctx context.Context) error {
 				}
 			}
 			j.Error = err.Error()
-			j.transition(failure, "")
+			note := ""
+			if errors.Is(err, errPolicyChanged) {
+				note = errPolicyChanged.Error()
+			}
+			j.transition(failure, note)
 			slog.Warn("migration job failed", "migration", m.ID, "job", j.Name, "status", failure, "error", err)
 		}
-		if err := w.store.editClaimed(m.ID, j, func(stored *Job) error {
-			*stored = *j
-			return nil
-		}); err != nil {
+		err = w.persistJobResult(m.ID, j)
+		if err != nil {
 			if errors.Is(err, errLeaseLost) {
 				continue
 			}
@@ -111,6 +138,32 @@ func (w *Worker) runJobs(ctx context.Context) error {
 		}
 		slog.Info("migration job finished", "migration", m.ID, "job", j.Name, "status", j.Status)
 	}
+	return nil
+}
+
+func (w *Worker) persistJobResult(id string, job *Job) error {
+	err := w.store.editClaimed(id, job, func(stored *Job) error {
+		*stored = *job
+		return nil
+	})
+	if !permanentSnapshotError(err) {
+		return err
+	}
+	slog.Warn("migration result rejected by storage", "migration", id, "job", job.Name, "error", err)
+	var fallback Job
+	if err := w.store.editClaimed(id, job, func(stored *Job) error {
+		failure := Failed
+		if stored.Status == Publishing {
+			failure = PublishFailed
+		}
+		stored.Error = err.Error()
+		stored.transition(failure, "result rejected by storage")
+		fallback = *stored
+		return nil
+	}); err != nil {
+		return err
+	}
+	*job = fallback
 	return nil
 }
 
@@ -129,6 +182,9 @@ func waitForWork(ctx context.Context, wake <-chan struct{}, poll time.Duration) 
 }
 
 func (w *Worker) process(ctx context.Context, m *Migration, j *Job) error {
+	if err := w.checkPolicy(m); err != nil {
+		return err
+	}
 	if j.Status == Publishing {
 		if w.publisher == nil {
 			return fmt.Errorf("DOCREVIEW_GITHUB_TOKEN is required to publish this draft")
@@ -145,6 +201,7 @@ func (w *Worker) process(ctx context.Context, m *Migration, j *Job) error {
 }
 
 func (w *Worker) analyze(ctx context.Context, m *Migration, j *Job) error {
+	ctx = source.WithScanBudget(ctx)
 	repo := m.Provider.Repo
 	if j.Revision == "" {
 		j.Revision = m.Pull.Head
@@ -197,14 +254,23 @@ func (w *Worker) analyze(ctx context.Context, m *Migration, j *Job) error {
 		}
 		result := res.Consumers[0]
 		j.Patch, report = result.Patch, res
-		manual = len(result.Warnings) > 0 || slices.ContainsFunc(result.Findings, func(f impact.Finding) bool {
+		manual = len(res.UnverifiedOperations) > 0 || len(result.Warnings) > 0 || slices.ContainsFunc(result.Findings, func(f impact.Finding) bool {
 			return f.Status != impact.PatchReady
 		})
 	}
-	j.Report, err = json.Marshal(report)
+	if len(j.Patch) > maxJobArtifact {
+		j.Patch = ""
+		return errSnapshotTooLarge
+	}
+	data, err := json.Marshal(report)
 	if err != nil {
 		return err
 	}
+	if len(data) > maxJobArtifact {
+		j.Patch = ""
+		return errSnapshotTooLarge
+	}
+	j.Report = data
 	if j.Patch != "" {
 		tree, err := verifyPatch(ctx, repo, j.Revision, j.Patch, false)
 		if err != nil {

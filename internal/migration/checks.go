@@ -21,7 +21,15 @@ func (c CheckResult) passed() bool { return c.Status == "completed" && c.Conclus
 
 func (g *github) requiredChecks(ctx context.Context, repo, revision string, requirements []RequiredCheck) ([]CheckResult, error) {
 	checks := make([]CheckResult, 0, len(requirements))
+	workflows, err := g.workflowChecks(ctx, repo, revision, requirements)
+	if err != nil {
+		return checks, err
+	}
 	for _, required := range requirements {
+		if check, ok := workflows[required]; ok {
+			checks = append(checks, check)
+			continue
+		}
 		check, err := g.latestCheck(ctx, repo, revision, required)
 		if err != nil {
 			return checks, err
@@ -32,6 +40,10 @@ func (g *github) requiredChecks(ctx context.Context, repo, revision string, requ
 }
 
 func (g *github) latestCheck(ctx context.Context, repo, revision string, required RequiredCheck) (CheckResult, error) {
+	if strings.EqualFold(required.App, "github-actions") {
+		checks, err := g.workflowChecks(ctx, repo, revision, []RequiredCheck{required})
+		return checks[required], err
+	}
 	result := CheckResult{RequiredCheck: required, Status: "missing"}
 	const pageSize = 100
 	for page := 1; page <= 10; page++ {
@@ -101,9 +113,21 @@ func (g *github) draftValidation(ctx context.Context, j *Job) (DraftValidation, 
 		return result, err
 	}
 	if !shaPattern.MatchString(first.Head.SHA) || first.Base.Ref != j.Target.Branch {
-		return result, fmt.Errorf("GitHub draft no longer matches its registered target")
+		return result, fmt.Errorf("GitHub draft no longer matches its registered target: %w", errConflict)
 	}
-	checks, err := g.requiredChecks(ctx, repo, first.Head.SHA, j.Target.Checks)
+	if err := g.verifyDraftHead(ctx, repo, first.Head.SHA, j); err != nil {
+		return result, err
+	}
+	if first.Merged {
+		return DraftValidation{URL: j.DraftURL, State: first.State, Merged: true, Revision: first.Head.SHA}, nil
+	}
+	if first.State != "open" {
+		return result, errConflict
+	}
+	if err := g.validateDraftBase(ctx, repo, j); err != nil {
+		return result, err
+	}
+	checks, err := g.draftCheckRuns(ctx, repo, first.Head.SHA, j.Target.Checks)
 	if err != nil {
 		return result, err
 	}
@@ -111,13 +135,27 @@ func (g *github) draftValidation(ctx context.Context, j *Job) (DraftValidation, 
 	if err := g.call(ctx, http.MethodGet, route, nil, &current); err != nil {
 		return result, err
 	}
-	if current.Head.SHA != first.Head.SHA || current.Base.Ref != first.Base.Ref {
+	if current.Head.SHA != first.Head.SHA || current.Base.Ref != first.Base.Ref || current.Base.SHA != first.Base.SHA ||
+		current.State != first.State || current.Merged != first.Merged {
 		return result, errConflict
+	}
+	if err := g.validateDraftBase(ctx, repo, j); err != nil {
+		return result, err
 	}
 	return DraftValidation{URL: j.DraftURL, State: current.State, Draft: current.Draft, Merged: current.Merged,
 		Revision: first.Head.SHA, Checks: checks, Passed: allPassed(checks)}, nil
 }
 
+func (g *github) validateDraftBase(ctx context.Context, repo string, j *Job) error {
+	revision, err := g.branchRevision(ctx, repo, j.Target.Branch)
+	if err != nil {
+		return err
+	}
+	if revision != j.Revision {
+		return fmt.Errorf("downstream base has advanced since approval: %w", errConflict)
+	}
+	return nil
+}
 func allPassed(checks []CheckResult) bool {
 	if len(checks) == 0 {
 		return false

@@ -8,14 +8,33 @@ import (
 	"time"
 )
 
-func (s *PostgresStore) scheduleRetirement(id string, enable bool, now time.Time) (*RetirementWatch, error) {
+func (s *PostgresStore) scheduleRetirement(id string, enable bool, now time.Time, actor ...string) (*RetirementWatch, error) {
 	var watch *RetirementWatch
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var provider string
+		if enable {
+			var err error
+			provider, err = lockMigrationProvider(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+		}
 		m, err := lockedMigration(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		changed, err := setRetirement(m, enable, now)
+		if enable && (m.Retirement == nil || m.Retirement.NextCheck.IsZero()) {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM docreview_work AS w
+				JOIN docreview_migrations AS m ON m.id = w.migration_id WHERE m.provider = $1 AND w.job_name = ''`,
+				provider).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxRetirements {
+				return errAtCapacity
+			}
+		}
+		changed, err := setRetirement(m, enable, now, actor...)
 		watch = m.Retirement
 		if err != nil || !changed {
 			return err
@@ -124,11 +143,7 @@ func (s *PostgresStore) ImportLocalState(dir string) (created, existing int, err
 		return 0, 0, err
 	}
 	defer local.Close()
-	ids, err := local.list("")
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, id := range ids {
+	for _, id := range local.ids {
 		m, err := local.get(id)
 		if err != nil {
 			return created, existing, err

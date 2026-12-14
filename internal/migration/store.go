@@ -1,11 +1,15 @@
 package migration
 
 import (
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,14 +37,18 @@ const (
 )
 
 type Pull struct {
-	Repository string `json:"repository"`
-	Number     int    `json:"number"`
-	Base       string `json:"base"`
-	Head       string `json:"head"`
+	Repository    string `json:"repository"`
+	Number        int    `json:"number"`
+	Base          string `json:"base"`
+	Head          string `json:"head"`
+	PolicyVersion string `json:"policy_version,omitempty"`
 }
 
 func (p Pull) id() string {
 	data := fmt.Sprintf("%s/%d/%s/%s", strings.ToLower(p.Repository), p.Number, p.Base, p.Head)
+	if p.PolicyVersion != "" {
+		data += "/" + p.PolicyVersion
+	}
 	sum := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(sum[:])
 }
@@ -49,6 +57,7 @@ type Audit struct {
 	Status Status    `json:"status"`
 	At     time.Time `json:"at"`
 	Note   string    `json:"note,omitempty"`
+	Actor  string    `json:"actor,omitempty"`
 }
 
 type Job struct {
@@ -63,19 +72,23 @@ type Job struct {
 	Tree            string          `json:"patched_tree,omitempty"`
 	Report          json.RawMessage `json:"report,omitempty"`
 	DraftURL        string          `json:"draft_url,omitempty"`
+	DraftRevision   string          `json:"draft_revision,omitempty"`
 	Audit           []Audit         `json:"audit"`
 	Target          *Consumer       `json:"target,omitempty"`
+	patchPresent    bool
+	reportPresent   bool
 	lease           string
 }
 
 type Migration struct {
-	ID              string           `json:"id"`
-	Pull            Pull             `json:"pull_request"`
-	Provider        Provider         `json:"provider"`
-	Created         time.Time        `json:"created_at"`
-	Jobs            []Job            `json:"jobs"`
-	Retirement      *RetirementWatch `json:"retirement,omitempty"`
-	retirementLease string
+	ID                string           `json:"id"`
+	Pull              Pull             `json:"pull_request"`
+	Provider          Provider         `json:"provider"`
+	Created           time.Time        `json:"created_at"`
+	Jobs              []Job            `json:"jobs"`
+	Retirement        *RetirementWatch `json:"retirement,omitempty"`
+	EvidenceExpiredAt time.Time        `json:"evidence_expired_at,omitzero"`
+	retirementLease   string
 }
 
 func (j *Job) transition(status Status, note string) {
@@ -93,18 +106,20 @@ var (
 // in both the local and shared deployment modes.
 type StateStore interface {
 	Close() error
-	enqueue(Pull, Config) (string, bool, error)
+	enqueue(Pull, Config, ...string) (string, bool, error)
 	get(string) (*Migration, error)
-	list(string) ([]string, error)
+	readScoped(context.Context, string, principal, snapshotRead, string) (*Migration, error)
+	browse(context.Context, browseQuery) ([]migrationSummary, error)
 	edit(string, string, func(*Job) error) error
 	claim() (*Migration, *Job, error)
 	editClaimed(string, *Job, func(*Job) error) error
 	abandonJob(string, *Job) error
-	scheduleRetirement(string, bool, time.Time) (*RetirementWatch, error)
+	scheduleRetirement(string, bool, time.Time, ...string) (*RetirementWatch, error)
 	nextRetirement(time.Time) (*Migration, time.Time, error)
 	finishRetirement(*Migration, retirementResult, time.Time, time.Duration) error
 	abandonRetirement(*Migration) error
 	signalRetirements(downstreamSignal, time.Time) (int, error)
+	pruneEvidence(context.Context, time.Time, time.Time, int) (int, error)
 	pollInterval() time.Duration
 }
 
@@ -113,13 +128,17 @@ type StateStore interface {
 type Store struct {
 	mu              sync.Mutex
 	dir             string
+	root            *os.Root
 	lock            *os.File
 	ids             []string
-	providers       map[string]string
+	newest          []browseCursor
+	summaries       map[string]migrationSummary
 	queue           []jobKey
 	retirements     map[string]time.Time
 	retirementRepos map[string]map[string]struct{}
 	inFlight        map[string]uint64
+	evidenceBytes   map[string]int64
+	totalEvidence   int64
 }
 
 type jobKey struct{ id, name string }
@@ -129,30 +148,63 @@ func OpenStore(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := prepareStateDirectory(dir); err != nil {
 		return nil, err
 	}
-	lock, err := lockDirectory(filepath.Join(dir, ".lock"))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			root.Close()
+		}
+	}()
+	if err := prepareOpenedState(root); err != nil {
+		return nil, err
+	}
+	if _, err := root.Lstat(".lock"); err == nil {
+		if err := verifyOpenedState(root, ".lock", false); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	lock, err := lockStateRoot(root)
 	if err != nil {
 		return nil, fmt.Errorf("open migration state lock: %w", err)
 	}
-	store := &Store{dir: dir, lock: lock, retirements: make(map[string]time.Time),
-		providers: make(map[string]string), retirementRepos: make(map[string]map[string]struct{}), inFlight: make(map[string]uint64)}
-	entries, err := os.ReadDir(dir)
+	store := &Store{dir: dir, root: root, lock: lock, retirements: make(map[string]time.Time),
+		summaries: make(map[string]migrationSummary), evidenceBytes: make(map[string]int64),
+		retirementRepos: make(map[string]map[string]struct{}), inFlight: make(map[string]uint64)}
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		lock.Close()
 		return nil, err
 	}
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".json")
-		if ok && idPattern.MatchString(id) && entry.Type().IsRegular() {
+		if ok && idPattern.MatchString(id) {
+			if err := verifyOpenedState(root, entry.Name(), false); err != nil {
+				lock.Close()
+				return nil, err
+			}
 			m, err := store.read(id)
 			if err != nil {
 				lock.Close()
 				return nil, err
 			}
 			store.ids = append(store.ids, id)
-			store.providers[id] = strings.ToLower(m.Pull.Repository)
+			bytes, err := snapshotEvidenceBytes(m)
+			if err != nil {
+				lock.Close()
+				return nil, err
+			}
+			store.evidenceBytes[id] = bytes
+			store.totalEvidence += bytes
+			store.summaries[id] = summarizeMigration(m)
+			store.newest = append(store.newest, browseCursor{m.Created, id})
 			store.indexRetirement(m)
 			for _, job := range m.Jobs {
 				switch job.Status {
@@ -162,21 +214,31 @@ func OpenStore(dir string) (*Store, error) {
 			}
 		}
 	}
+	slices.SortFunc(store.newest, newestFirst)
+	opened = true
 	return store, nil
 }
 
-func (s *Store) Close() error { return s.lock.Close() }
+func (s *Store) Close() error { return errors.Join(s.lock.Close(), s.root.Close()) }
 
 func (s *Store) read(id string) (*Migration, error) {
 	if !idPattern.MatchString(id) {
 		return nil, errNotFound
 	}
-	data, err := os.ReadFile(filepath.Join(s.dir, id+".json"))
+	file, err := s.root.Open(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxSnapshotRead+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSnapshotRead {
+		return nil, errSnapshotTooLarge
 	}
 	var m Migration
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -186,45 +248,66 @@ func (s *Store) read(id string) (*Migration, error) {
 }
 
 func (s *Store) save(m *Migration) error {
-	temp, err := os.CreateTemp(s.dir, ".migration-*")
+	data, err := marshalSnapshot(m)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp.Name())
-	writeErr := json.NewEncoder(temp).Encode(m)
+	size, err := snapshotEvidenceBytes(m)
+	if err != nil {
+		return err
+	}
+	delta := size - s.evidenceBytes[m.ID]
+	if delta > 0 && s.totalEvidence+delta > maxStoredEvidence {
+		return errEvidenceStorageFull
+	}
+	name := ".migration-" + rand.Text()
+	temp, err := s.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer s.root.Remove(name)
+	_, writeErr := temp.Write(data)
 	if writeErr == nil {
 		writeErr = temp.Sync()
 	}
 	if err := errors.Join(writeErr, temp.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(temp.Name(), filepath.Join(s.dir, m.ID+".json")); err != nil {
+	if err := s.root.Rename(name, m.ID+".json"); err != nil {
 		return err
 	}
+	s.summaries[m.ID] = summarizeMigration(m)
+	s.evidenceBytes[m.ID] = size
+	s.totalEvidence += delta
 	s.indexRetirement(m)
 	return nil
 }
 
-func (s *Store) enqueue(p Pull, c Config) (string, bool, error) {
+func (s *Store) enqueue(p Pull, c Config, actor ...string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := p.id()
 	if _, err := s.read(id); !errors.Is(err, errNotFound) {
 		return id, false, err
 	}
-	m := newMigration(p, c)
+	m := newMigration(p, c, actor...)
+	if err := s.checkAdmission(&m); err != nil {
+		return "", false, err
+	}
 	if err := s.save(&m); err != nil {
 		return "", false, err
 	}
 	s.ids = append(s.ids, id)
-	s.providers[id] = strings.ToLower(p.Repository)
+	key := browseCursor{m.Created, m.ID}
+	i, _ := slices.BinarySearchFunc(s.newest, key, newestFirst)
+	s.newest = slices.Insert(s.newest, i, key)
 	for _, job := range m.Jobs {
 		s.queue = append(s.queue, jobKey{id, job.Name})
 	}
 	return id, true, nil
 }
 
-func newMigration(p Pull, c Config) Migration {
+func newMigration(p Pull, c Config, actor ...string) Migration {
 	m := Migration{ID: p.id(), Pull: p, Provider: c.Provider, Created: time.Now().UTC()}
 	if len(c.Provider.Docs) > 0 {
 		m.Jobs = append(m.Jobs, Job{Name: "provider-docs"})
@@ -234,6 +317,9 @@ func newMigration(p Pull, c Config) Migration {
 	}
 	for i := range m.Jobs {
 		m.Jobs[i].transition(Queued, "")
+		if len(actor) > 0 {
+			m.Jobs[i].Audit[0].Actor = actor[0]
+		}
 	}
 	return m
 }
@@ -242,19 +328,6 @@ func (s *Store) get(id string) (*Migration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.read(id)
-}
-
-func (s *Store) list(provider string) ([]string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key := strings.ToLower(provider)
-	ids := []string{}
-	for _, id := range s.ids {
-		if key == "" || s.providers[id] == key {
-			ids = append(ids, id)
-		}
-	}
-	return ids, nil
 }
 
 func (m *Migration) job(name string) (*Job, error) {
@@ -279,6 +352,9 @@ func (s *Store) edit(id, name string, fn func(*Job) error) error {
 	before := job.Status
 	if err := fn(job); err != nil {
 		return err
+	}
+	if !jobScheduled(before) && jobScheduled(job.Status) && s.pendingJobs(m.Pull.Repository) >= maxPending {
+		return errAtCapacity
 	}
 	if err := s.save(m); err != nil {
 		return err

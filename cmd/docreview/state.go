@@ -10,17 +10,18 @@ import (
 	"docreview/internal/migration"
 )
 
-func openPostgres(ctx context.Context) (*migration.PostgresStore, error) {
+func openPostgres(ctx context.Context, allowLocal bool) (*migration.PostgresStore, error) {
 	dsn := os.Getenv("DOCREVIEW_POSTGRES_DSN")
 	if dsn == "" {
 		return nil, fmt.Errorf("set DOCREVIEW_POSTGRES_DSN for PostgreSQL storage")
 	}
-	return migration.OpenPostgres(ctx, dsn)
+	return migration.OpenPostgres(ctx, dsn, allowLocal)
 }
 
 func importState(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("import-state", flag.ContinueOnError)
 	path := flags.String("state", "", "Existing local migration state directory")
+	allowLocalPostgres := flags.Bool("allow-local-postgres", false, "Allow local-only PostgreSQL connections without mandatory certificate verification")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -34,7 +35,7 @@ func importState(ctx context.Context, args []string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("state path must be a directory")
 	}
-	store, err := openPostgres(ctx)
+	store, err := openPostgres(ctx, *allowLocalPostgres)
 	if err != nil {
 		return err
 	}

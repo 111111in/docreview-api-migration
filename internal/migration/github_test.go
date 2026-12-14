@@ -63,7 +63,7 @@ func verifyDraftRecovery(t *testing.T, first, second *PostgresStore) {
 	url := "https://github.com/demo/client/pull/17"
 	var branch, prBody string
 	var createBranch, createPull int
-	stale, superseded, dropList := true, true, false
+	stale, superseded, dropList, mismatched := true, true, false, false
 	g := newGitHub("test-token")
 	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
@@ -93,7 +93,13 @@ func verifyDraftRecovery(t *testing.T, first, second *PostgresStore) {
 			if r.URL.Query().Get("head") != "demo:"+branch || r.URL.Query().Get("state") != "all" {
 				t.Fatalf("unexpected lookup %s", r.URL)
 			}
-			return answer(http.StatusOK, []githubPull{{Head: githubRef{Ref: branch}, Base: githubRef{Ref: "main"}, URL: url, Body: prBody}})
+			return answer(http.StatusOK, []githubPull{{Head: githubRef{Ref: branch, SHA: commit}, Base: githubRef{Ref: "main"}, URL: url, Body: prBody}})
+		case "GET /repos/demo/client/git/commits/" + commit:
+			currentTree := tree.Head
+			if mismatched {
+				currentTree = tree.Base
+			}
+			return answer(http.StatusOK, map[string]any{"tree": githubRef{SHA: currentTree}, "parents": []githubRef{{SHA: revision}}})
 		case "GET /repos/demo/provider/pulls/1":
 			head := m.Pull.Head
 			if superseded {
@@ -192,12 +198,20 @@ func verifyDraftRecovery(t *testing.T, first, second *PostgresStore) {
 	if result, err := g.draft(ctx, m, job); err != nil || result != url {
 		t.Fatalf("recover existing draft: %s %v", result, err)
 	}
+	if job.DraftRevision != commit {
+		t.Fatal("recovered draft did not record its verified commit")
+	}
+	mismatched = true
+	if _, err := g.draft(ctx, m, job); !errors.Is(err, errConflict) {
+		t.Fatalf("changed draft was treated as the approved publication: %v", err)
+	}
 	if createBranch != 1 || createPull != 1 {
 		t.Fatalf("duplicate publication: %d branches, %d PRs", createBranch, createPull)
 	}
 	if second != nil {
 		if err := second.editClaimed(m.ID, job, func(stored *Job) error {
 			stored.DraftURL = url
+			stored.DraftRevision = job.DraftRevision
 			stored.transition(Published, url)
 			return nil
 		}); err != nil {

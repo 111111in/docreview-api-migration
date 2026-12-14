@@ -41,6 +41,7 @@ type RetirementObservation struct {
 	State     RetirementState              `json:"state"`
 	Reason    string                       `json:"reason,omitempty"`
 	Consumers []RetirementConsumerEvidence `json:"consumers,omitempty"`
+	Actor     string                       `json:"actor,omitempty"`
 }
 
 type RetirementConsumerEvidence struct {
@@ -124,21 +125,32 @@ func (s *Store) indexRetirement(m *Migration) {
 	}
 }
 
-func (s *Store) scheduleRetirement(id string, enable bool, now time.Time) (*RetirementWatch, error) {
+func (s *Store) scheduleRetirement(id string, enable bool, now time.Time, actor ...string) (*RetirementWatch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, err := s.read(id)
 	if err != nil {
 		return nil, err
 	}
-	changed, err := setRetirement(m, enable, now)
+	if enable && (m.Retirement == nil || m.Retirement.NextCheck.IsZero()) {
+		count := 0
+		for tracked := range s.retirements {
+			if strings.EqualFold(s.summaries[tracked].Pull.Repository, m.Pull.Repository) {
+				count++
+			}
+		}
+		if count >= maxRetirements {
+			return nil, errAtCapacity
+		}
+	}
+	changed, err := setRetirement(m, enable, now, actor...)
 	if err != nil || !changed {
 		return m.Retirement, err
 	}
 	return m.Retirement, s.save(m)
 }
 
-func setRetirement(m *Migration, enable bool, now time.Time) (bool, error) {
+func setRetirement(m *Migration, enable bool, now time.Time, actor ...string) (bool, error) {
 	if enable {
 		if _, err := m.retirementConfig(); err != nil {
 			return false, err
@@ -164,6 +176,9 @@ func setRetirement(m *Migration, enable bool, now time.Time) (bool, error) {
 		w.observe(now, RetirementPending, "", nil)
 	} else {
 		w.observe(now, RetirementPaused, "", nil)
+	}
+	if len(actor) > 0 {
+		w.History[len(w.History)-1].Actor = actor[0]
 	}
 	return true, nil
 }
@@ -200,7 +215,7 @@ type retirementResult struct {
 func (s *Store) finishRetirement(m *Migration, result retirementResult, now time.Time, interval time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.releaseRetirement(m) {
+	if generation, claimed := s.inFlight[m.ID]; !claimed || generation != m.Retirement.Generation {
 		return nil
 	}
 	current, err := s.read(m.ID)
@@ -209,10 +224,15 @@ func (s *Store) finishRetirement(m *Migration, result retirementResult, now time
 	}
 	w := current.Retirement
 	if w == nil || w.Generation != m.Retirement.Generation {
+		s.releaseRetirement(m)
 		return nil // A reviewer paused or requested a new evaluation.
 	}
 	recordRetirement(w, result, now, interval)
-	return s.save(current)
+	err = s.save(current)
+	if !permanentSnapshotError(err) {
+		s.releaseRetirement(m)
+	}
+	return err
 }
 
 func recordRetirement(w *RetirementWatch, result retirementResult, now time.Time, interval time.Duration) {
@@ -248,6 +268,9 @@ func (s *Store) abandonRetirement(m *Migration) error {
 }
 
 func (w *Worker) evaluateRetirement(ctx context.Context, m *Migration) retirementResult {
+	if err := w.checkPolicy(m); err != nil {
+		return retirementResult{state: RetirementSuperseded, reason: "repository_policy_changed"}
+	}
 	if w.github.token == "" {
 		return retirementResult{state: RetirementUnavailable, reason: "github_token_missing"}
 	}
@@ -282,6 +305,9 @@ func (w *Worker) evaluateRetirement(ctx context.Context, m *Migration) retiremen
 		return result
 	}
 	state := RetirementBlocked
+	if len(report.UnverifiedOperations) > 0 {
+		return retirementResult{state: state, reason: "unverified_provider_operations", report: report}
+	}
 	switch {
 	case len(report.Retirements) == 0:
 		state = RetirementNotApplicable
@@ -371,7 +397,14 @@ func (w *Worker) runRetirements(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return w.store.abandonRetirement(done.migration)
 			}
-			if err := w.store.finishRetirement(done.migration, done.result, time.Now().UTC(), w.retirementInterval); err != nil {
+			now := time.Now().UTC()
+			err := w.store.finishRetirement(done.migration, done.result, now, w.retirementInterval)
+			if permanentSnapshotError(err) {
+				slog.Warn("retirement evidence rejected by storage", "migration", done.migration.ID, "error", err)
+				fallback := retirementResult{state: RetirementUnavailable, reason: "retirement_evidence_rejected"}
+				err = w.store.finishRetirement(done.migration, fallback, now, w.retirementInterval)
+			}
+			if err != nil {
 				return err
 			}
 		}

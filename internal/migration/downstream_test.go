@@ -36,7 +36,7 @@ func TestSharedDownstreamRoutesAcrossServices(t *testing.T) {
 	revisions := make(map[string]string)
 	for name, target := range map[string]*Consumer{"portal": &shared, "billing-cli": &billing, "catalog-cli": &catalog} {
 		target.Name, target.GitHub, target.Branch = name, "example/"+name, "main"
-		target.Checks = []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}
+		target.Checks = []RequiredCheck{{Name: "consumer-contract", App: "fixture-ci"}}
 		code := filepath.Join(target.Repo, "client.go")
 		source := readFixtureFile(t, code)
 		source = strings.Replace(source, `"event_types"`, `"eventTypes"`, 1)
@@ -97,7 +97,7 @@ func TestSharedDownstreamRoutesAcrossServices(t *testing.T) {
 		}
 	}
 	checkEvent := func(check, branch string) *http.Request {
-		return signedSignal("check_run", fmt.Sprintf(`{"action":"completed","repository":{"full_name":"Example/portal"},"check_run":{"id":75,"head_sha":%q,"name":%q,"status":"completed","conclusion":"success","app":{"slug":"github-actions"},"check_suite":{"head_branch":%q}}}`,
+		return signedSignal("check_run", fmt.Sprintf(`{"action":"completed","repository":{"full_name":"Example/portal"},"check_run":{"id":75,"head_sha":%q,"name":%q,"status":"completed","conclusion":"success","app":{"slug":"fixture-ci"},"check_suite":{"head_branch":%q}}}`,
 			revisions["portal"], check, branch))
 	}
 	send(t, handler, checkEvent("other-check", "main"), http.StatusNoContent)

@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"path/filepath"
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 //go:embed postgres_schema.sql
@@ -27,12 +29,12 @@ const (
 	databaseTimeout = 15 * time.Second
 )
 
-func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
-	db, err := sql.Open("postgres", dsn)
+func OpenPostgres(ctx context.Context, dsn string, allowLocal bool) (*PostgresStore, error) {
+	connector, err := postgresConnector(dsn, allowLocal)
 	if err != nil {
-		// Driver configuration errors may contain values from the connection string.
-		return nil, fmt.Errorf("invalid PostgreSQL connection settings")
+		return nil, err
 	}
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(24)
 	db.SetMaxIdleConns(8)
 	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
@@ -48,6 +50,69 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		return nil, fmt.Errorf("initialize PostgreSQL migration store: %w", err)
 	}
 	return &PostgresStore{db: db, leaseFor: taskTimeout + time.Minute}, nil
+}
+
+func postgresConnector(dsn string, allowLocal bool) (*pq.Connector, error) {
+	invalid := errors.New("invalid PostgreSQL connection settings")
+	cfg, err := pq.NewConfig(dsn)
+	if err != nil {
+		// Driver configuration errors may contain values from the connection string.
+		return nil, invalid
+	}
+	if !allowLocal {
+		cfg.SSLMode = pq.SSLModeVerifyFull
+	}
+	if cfg.ConnectTimeout <= 0 || cfg.ConnectTimeout > databaseTimeout {
+		cfg.ConnectTimeout = databaseTimeout
+	}
+	connector, err := pq.NewConnectorConfig(cfg)
+	if err != nil {
+		return nil, invalid
+	}
+	if allowLocal {
+		connector.Dialer(localPostgresDialer{})
+	}
+	return connector, nil
+}
+
+var errRemotePostgres = errors.New("-allow-local-postgres requires a loopback address or local Unix socket")
+
+type localPostgresDialer struct{}
+
+func (d localPostgresDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+func (d localPostgresDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.DialContext(ctx, network, address)
+}
+
+func (localPostgresDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	var d net.Dialer
+	if network == "unix" && (filepath.IsAbs(address) || strings.HasPrefix(address, "@")) {
+		return d.DialContext(ctx, network, address)
+	}
+	if network != "tcp" {
+		return nil, errRemotePostgres
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, errRemotePostgres
+	}
+	if strings.EqualFold(host, "localhost") {
+		// Resolve localhost without DNS or hosts-file aliases.
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+		if err == nil {
+			return conn, nil
+		}
+		return d.DialContext(ctx, network, net.JoinHostPort("::1", port))
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return nil, errRemotePostgres
+	}
+	return d.DialContext(ctx, network, address)
 }
 
 func (s *PostgresStore) Close() error { return s.db.Close() }
@@ -90,9 +155,12 @@ func decodeMigration(row *sql.Row) (*Migration, error) {
 }
 
 func (s *PostgresStore) get(id string) (*Migration, error) {
+	if !idPattern.MatchString(id) {
+		return nil, errNotFound
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
 	defer cancel()
-	return decodeMigration(s.db.QueryRowContext(ctx, "SELECT document FROM docreview_migrations WHERE id = $1", id))
+	return decodeMigration(s.db.QueryRowContext(ctx, `SELECT document FROM docreview_migrations WHERE id = $1`, id))
 }
 
 func lockedMigration(ctx context.Context, tx *sql.Tx, id string) (*Migration, error) {
@@ -100,23 +168,25 @@ func lockedMigration(ctx context.Context, tx *sql.Tx, id string) (*Migration, er
 }
 
 func saveMigration(ctx context.Context, tx *sql.Tx, m *Migration) error {
-	data, err := json.Marshal(m)
+	data, err := marshalSnapshot(m)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE docreview_migrations SET document = $2::jsonb WHERE id = $1", m.ID, string(data))
-	return err
+	_, err = tx.ExecContext(ctx, "UPDATE docreview_migrations SET document = $2::jsonb, updated_at = now() WHERE id = $1", m.ID, string(data))
+	return postgresSnapshotError(err)
 }
 
-func (s *PostgresStore) list(provider string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
-	defer cancel()
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM docreview_migrations
-		WHERE $1 = '' OR provider = $1 ORDER BY created_at, id`, strings.ToLower(provider))
-	if err != nil {
-		return nil, err
+func postgresSnapshotError(err error) error {
+	var failure *pq.Error
+	if errors.As(err, &failure) {
+		if failure.Code == "P5401" {
+			return errEvidenceStorageFull
+		}
+		if failure.Code.Class() == "22" {
+			return fmt.Errorf("%w (PostgreSQL %s)", errInvalidSnapshot, failure.Code)
+		}
 	}
-	return migrationIDs(rows)
+	return err
 }
 
 func migrationIDs(rows *sql.Rows) ([]string, error) {
@@ -132,23 +202,33 @@ func migrationIDs(rows *sql.Rows) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func (s *PostgresStore) enqueue(p Pull, c Config) (string, bool, error) {
-	m := newMigration(p, c)
-	created, err := s.insert(&m)
+func (s *PostgresStore) enqueue(p Pull, c Config, actor ...string) (string, bool, error) {
+	m := newMigration(p, c, actor...)
+	created, err := s.insertMigration(&m, true)
 	return m.ID, created, err
 }
 
 func (s *PostgresStore) insert(m *Migration) (bool, error) {
+	return s.insertMigration(m, false)
+}
+
+func (s *PostgresStore) insertMigration(m *Migration, enforceAdmission bool) (bool, error) {
 	created := false
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		data, err := json.Marshal(m)
+		if enforceAdmission {
+			duplicate, err := checkPostgresAdmission(ctx, tx, m)
+			if err != nil || duplicate {
+				return err
+			}
+		}
+		data, err := marshalSnapshot(m)
 		if err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO docreview_migrations (id, provider, created_at, document)
 			VALUES ($1, $2, $3, $4::jsonb) ON CONFLICT (id) DO NOTHING`, m.ID, strings.ToLower(m.Pull.Repository), m.Created, string(data))
 		if err != nil {
-			return err
+			return postgresSnapshotError(err)
 		}
 		n, err := result.RowsAffected()
 		if err != nil || n == 0 {
@@ -286,6 +366,14 @@ func (s *PostgresStore) editClaimed(id string, job *Job, fn func(*Job) error) er
 
 func (s *PostgresStore) editJob(id, name, token string, fn func(*Job) error) error {
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var provider string
+		if token == "" {
+			var err error
+			provider, err = lockMigrationProvider(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+		}
 		m, err := lockedMigration(ctx, tx, id)
 		if err != nil {
 			return err
@@ -306,6 +394,18 @@ func (s *PostgresStore) editJob(id, name, token string, fn func(*Job) error) err
 		before := j.Status
 		if err := fn(j); err != nil {
 			return err
+		}
+		if !jobScheduled(before) && jobScheduled(j.Status) {
+			if provider == "" {
+				return errConflict
+			}
+			pending, err := pendingPostgresJobs(ctx, tx, provider)
+			if err != nil {
+				return err
+			}
+			if pending >= maxPending {
+				return errAtCapacity
+			}
 		}
 		switch {
 		case jobQueued(j.Status) && j.Status != before:

@@ -14,7 +14,8 @@
       "repo": "../../repos/event-cli",
       "roots": ["."],
       "hosts": ["api.example.test"],
-      "required_checks": [{"name": "consumer-contract", "app": "github-actions"}],
+      "build_targets": [{"goos": "linux", "goarch": "amd64"}],
+      "required_checks": [{"name": "consumer-contract", "app": "github-actions", "workflow_id": 123456789}],
       "fetch": true
     },
     {

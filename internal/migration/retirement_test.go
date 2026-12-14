@@ -21,7 +21,7 @@ func TestRetirementWatchResumesAndRefreshesEvidence(t *testing.T) {
 	config.Consumers = config.Consumers[:1]
 	target := &config.Consumers[0]
 	target.GitHub, target.Branch = "example/event-cli", "main"
-	target.Checks = []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}
+	target.Checks = []RequiredCheck{{Name: "consumer-contract", App: "fixture-ci"}}
 	dir := filepath.Join(root, "state")
 	store, err := OpenStore(dir)
 	if err != nil {
@@ -149,7 +149,7 @@ func TestPausingRetirementRejectsInFlightResult(t *testing.T) {
 	config.Consumers = config.Consumers[:1]
 	c := &config.Consumers[0]
 	c.GitHub, c.Branch = "example/event-cli", "main"
-	c.Checks = []RequiredCheck{{Name: "consumer-contract", App: "github-actions"}}
+	c.Checks = []RequiredCheck{{Name: "consumer-contract", App: "fixture-ci"}}
 	store, err := OpenStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
