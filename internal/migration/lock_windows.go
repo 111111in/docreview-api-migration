@@ -113,6 +113,8 @@ func verifyStateEntry(path string, directory bool) error {
 	return verifyStateACL(sd, path)
 }
 
+func prepareOpenedState(root *os.Root) error { return verifyOpenedState(root, ".", true) }
+
 func verifyOpenedState(root *os.Root, name string, directory bool) error {
 	file, err := root.Open(name)
 	if err != nil {

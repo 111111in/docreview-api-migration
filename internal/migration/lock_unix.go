@@ -4,6 +4,7 @@ package migration
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"syscall"
 )
@@ -28,6 +29,37 @@ func flock(file *os.File, err error) (*os.File, error) {
 }
 
 func prepareStateDirectory(path string) error { return os.MkdirAll(path, 0700) }
+
+func prepareOpenedState(root *os.Root) error {
+	info, err := root.Lstat(".")
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("state directory must be owned by the service account and protected against writes by others: %s", root.Name())
+	}
+	if info.Mode().Perm()&0077 == 0 {
+		return nil
+	}
+	// A caller can supply a newly created, empty directory with the standard
+	// umask. Restrict it before creating the lockfile or writing any snapshots.
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	entries, err := dir.Readdirnames(1)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	if len(entries) != 0 {
+		return fmt.Errorf("existing state directory must be private: %s", root.Name())
+	}
+	if err := dir.Chmod(0700); err != nil {
+		return err
+	}
+	return verifyOpenedState(root, ".", true)
+}
 
 func verifyOpenedState(root *os.Root, name string, directory bool) error {
 	info, err := root.Lstat(name)

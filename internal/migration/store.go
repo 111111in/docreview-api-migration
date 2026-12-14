@@ -161,7 +161,7 @@ func OpenStore(dir string) (*Store, error) {
 			root.Close()
 		}
 	}()
-	if err := verifyOpenedState(root, ".", true); err != nil {
+	if err := prepareOpenedState(root); err != nil {
 		return nil, err
 	}
 	if _, err := root.Lstat(".lock"); err == nil {
