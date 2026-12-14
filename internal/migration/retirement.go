@@ -300,6 +300,9 @@ func (w *Worker) evaluateRetirement(ctx context.Context, m *Migration) retiremen
 		return result
 	}
 	state := RetirementBlocked
+	if len(report.UnverifiedOperations) > 0 {
+		return retirementResult{state: state, reason: "unverified_provider_operations", report: report}
+	}
 	switch {
 	case len(report.Retirements) == 0:
 		state = RetirementNotApplicable

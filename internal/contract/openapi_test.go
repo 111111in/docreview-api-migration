@@ -1,6 +1,10 @@
 package contract
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,15 +31,19 @@ func TestRetiringCoexistingFieldsRequiresExplicitCompatibleAlias(t *testing.T) {
 		{"different array item type", compatible, strings.Replace(retired, "items: {type: string}", "items: {type: integer}", 1), PossibleRename},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base, err := Parse([]byte(tc.base))
+			base, err := Parse(t.Context(), []byte(tc.base))
 			if err != nil {
 				t.Fatal(err)
 			}
-			head, err := Parse([]byte(tc.head))
+			head, err := Parse(t.Context(), []byte(tc.head))
 			if err != nil {
 				t.Fatal(err)
 			}
-			changes := Compare(base, head)["POST /api/v1/app/{app_id}/msg/search"]
+			diff, err := Compare(t.Context(), base, head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changes := diff["POST /api/v1/app/{app_id}/msg/search"]
 			if !slices.ContainsFunc(changes, func(change Change) bool {
 				return change.Field == "event_types" && change.Kind == tc.kind &&
 					(tc.kind != Renamed || change.Replacement == "eventTypes")
@@ -43,5 +51,34 @@ func TestRetiringCoexistingFieldsRequiresExplicitCompatibleAlias(t *testing.T) {
 				t.Fatalf("expected event_types change %q, got %+v", tc.kind, changes)
 			}
 		})
+	}
+}
+
+func TestOpenAPIBudgetCountsFieldsAcrossOperations(t *testing.T) {
+	fields := make(map[string]any)
+	for i := range 1024 {
+		fields[fmt.Sprintf("field%d", i)] = true
+	}
+	paths := make(map[string]any)
+	for i := range maxExpandedFields/len(fields) + 1 {
+		paths[fmt.Sprintf("/route%d", i)] = map[string]any{"post": map[string]any{"requestBody": map[string]any{"$ref": "#/body"}}}
+	}
+	body := map[string]any{"content": map[string]any{"application/json": map[string]any{
+		"schema": map[string]any{"type": "object", "properties": fields},
+	}}}
+	spec, err := json.Marshal(map[string]any{"openapi": "3.1.0", "paths": paths, "body": body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "expanded field declarations") {
+		t.Fatalf("expected shared field limit, got %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := Parse(ctx, spec); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected parsing cancellation, got %v", err)
+	}
+	if _, err := Compare(ctx, &Document{}, &Document{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected comparison cancellation, got %v", err)
 	}
 }

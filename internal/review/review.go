@@ -92,21 +92,28 @@ func Run(ctx context.Context, base, head source.Snapshot, opts Options) (*Report
 	if opts.Mode == Model && (opts.Resolver == nil || opts.ModelMax < 1) {
 		return nil, fmt.Errorf("model mode needs a resolver and a positive model budget")
 	}
-	baseSpec, err := load(base, opts.Spec)
+	baseSpec, err := load(ctx, base, opts.Spec)
 	if err != nil {
 		return nil, fmt.Errorf("base snapshot: %w", err)
 	}
-	headSpec, err := load(head, opts.Spec)
+	headSpec, err := load(ctx, head, opts.Spec)
 	if err != nil {
 		return nil, fmt.Errorf("head snapshot: %w", err)
+	}
+	changes, err := contract.Compare(ctx, baseSpec, headSpec)
+	if err != nil {
+		return nil, err
 	}
 	s := state{
 		opts:   opts,
 		report: &Report{Mode: opts.Mode, Spec: opts.Spec, Changes: []contract.Change{}, Findings: []Finding{}, Trace: []Trace{}},
-		base:   baseSpec, head: headSpec, changes: contract.Compare(baseSpec, headSpec),
+		base:   baseSpec, head: headSpec, changes: changes,
 	}
 	for _, key := range slices.Sorted(maps.Keys(s.changes)) {
 		s.report.Changes = append(s.report.Changes, s.changes[key]...)
+	}
+	for _, operation := range contract.UnverifiedRetirements(baseSpec, headSpec) {
+		s.report.Warnings = append(s.report.Warnings, "request schema requires manual retirement verification: "+operation)
 	}
 	if len(s.changes) == 0 {
 		return s.report, nil
@@ -165,12 +172,12 @@ func Run(ctx context.Context, base, head source.Snapshot, opts Options) (*Report
 	return s.report, nil
 }
 
-func load(snapshot source.Snapshot, name string) (*contract.Document, error) {
+func load(ctx context.Context, snapshot source.Snapshot, name string) (*contract.Document, error) {
 	data, err := snapshot.Read(name)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
-	parsed, err := contract.Parse(data)
+	parsed, err := contract.Parse(ctx, data)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}

@@ -121,11 +121,12 @@ func (h handler) reviewer(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (h handler) migration(r *http.Request) (*Migration, error) {
-	m, err := h.worker.store.get(r.PathValue("id"))
+	identity := caller(r)
+	m, err := h.worker.store.getScoped(r.Context(), r.PathValue("id"), identity)
 	if err != nil {
 		return nil, err
 	}
-	if !caller(r).permits(m.Pull.Repository) {
+	if !identity.permits(m.Pull.Repository) {
 		return nil, errNotFound
 	}
 	return m, nil

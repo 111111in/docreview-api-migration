@@ -153,7 +153,7 @@ func (s *PostgresStore) browse(ctx context.Context, query browseQuery) ([]migrat
 	return items, rows.Err()
 }
 
-func (h handler) browse(w http.ResponseWriter, r *http.Request) {
+func (h handler) browsePage(w http.ResponseWriter, r *http.Request) ([]migrationSummary, string, bool) {
 	params := r.URL.Query()
 	provider := strings.ToLower(strings.TrimSpace(params.Get("provider")))
 	limit, number := 20, 0
@@ -161,20 +161,20 @@ func (h handler) browse(w http.ResponseWriter, r *http.Request) {
 		var err error
 		if limit, err = strconv.Atoi(value); err != nil || limit < 1 || limit > 100 {
 			http.Error(w, "limit must be between 1 and 100", http.StatusBadRequest)
-			return
+			return nil, "", false
 		}
 	}
 	if value := params.Get("pr"); value != "" {
 		var err error
 		if number, err = strconv.Atoi(value); err != nil || number < 1 {
 			http.Error(w, "pr must be a positive number", http.StatusBadRequest)
-			return
+			return nil, "", false
 		}
 	}
 	cursor, err := decodeBrowseCursor(params.Get("cursor"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		return nil, "", false
 	}
 	identity := caller(r)
 	items, err := h.worker.store.browse(r.Context(), browseQuery{
@@ -182,7 +182,7 @@ func (h handler) browse(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		fail(w, err)
-		return
+		return nil, "", false
 	}
 	var next string
 	if len(items) > limit {
@@ -190,6 +190,15 @@ func (h handler) browse(w http.ResponseWriter, r *http.Request) {
 		next = (browseCursor{last.Created, last.ID}).encode()
 		items = items[:limit]
 	}
+	return items, next, true
+}
+
+func (h handler) browse(w http.ResponseWriter, r *http.Request) {
+	items, next, ok := h.browsePage(w, r)
+	if !ok {
+		return
+	}
+	identity := caller(r)
 	providers := make([]string, 0, len(h.registry))
 	for _, config := range h.registry {
 		if identity.permits(config.Provider.GitHub) {

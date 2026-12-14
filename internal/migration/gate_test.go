@@ -16,6 +16,30 @@ import (
 	"docreview/internal/impact"
 )
 
+func TestRetirementGateRequiresManualReviewForUnverifiedRequestObject(t *testing.T) {
+	provider := t.TempDir()
+	spec := filepath.Join(provider, "openapi.yaml")
+	const prefix = `{"openapi":"3.1.0","paths":{"/submit":{"post":{"requestBody":{"content":{"application/json":{"schema":`
+	const suffix = `}}}}}}}`
+	writeFixtureFile(t, spec, prefix+`{"type":"object","properties":{"previous":{"type":"string"}}}`+suffix)
+	initRepo(t, provider)
+	base := runGit(t, provider, "", "rev-parse", "HEAD")
+	writeFixtureFile(t, spec, prefix+`{"allOf":[{"type":"object","properties":{"replacement":{"type":"string"}}}]}`+suffix)
+	runGit(t, provider, "", "commit", "-qam", "Use a composed request schema")
+	head := runGit(t, provider, "", "rev-parse", "HEAD")
+	_, config := postgresFixture(1)
+	config.Provider.Repo = provider
+	g := newGitHub("")
+	g.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unverified provider must block before contacting GitHub: %s", r.URL)
+		return nil, nil
+	})
+	report, err := checkRetirement(t.Context(), config, base, head, g)
+	if err != nil || report.Ready || !slices.Equal(report.UnverifiedOperations, []string{"POST /submit"}) {
+		t.Fatalf("expected blocked retirement with the operation listed: %+v %v", report, err)
+	}
+}
+
 func TestRetirementGateRequiresCleanMergedCodeAndExactCI(t *testing.T) {
 	ctx := t.Context()
 	config, original := fixtures(t, t.TempDir())

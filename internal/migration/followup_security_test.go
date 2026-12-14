@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -110,18 +111,45 @@ func (b unreadWebhookBody) Read([]byte) (int, error) {
 }
 
 func TestWebhookBudgetStopsBeforeReadingBody(t *testing.T) {
-	budget := &requestBudget{concurrent: 1, perMinute: 2}
-	if !budget.acquire(httptest.NewRecorder(), "", time.Now()) {
+	budget := &requestBudget{concurrent: 8, concurrentPerActor: 1}
+	h := handler{webhookIngress: budget, webhookPeerSeed: maphash.MakeSeed()}
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/github", unreadWebhookBody{t})
+	peer := h.webhookPeer(r.RemoteAddr)
+	if !budget.acquire(httptest.NewRecorder(), peer, time.Now()) {
 		t.Fatal("could not reserve first slot")
 	}
-	defer budget.release()
-	h := handler{webhookBudget: budget}
-	r := httptest.NewRequest(http.MethodPost, "/webhooks/github", unreadWebhookBody{t})
+	defer budget.release(peer)
 	r.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("0", 64))
 	w := httptest.NewRecorder()
 	h.webhook(w, r)
 	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
 		t.Fatalf("expected rate limit with Retry-After, got %d %v", w.Code, w.Header())
+	}
+}
+
+func TestWebhookVerifiedBudgetIsIndependent(t *testing.T) {
+	h := handler{keys: LocalWebhookKey("fixture"), webhookPeerSeed: maphash.MakeSeed(),
+		webhookIngress: &requestBudget{concurrent: 8, perActor: 4},
+		webhookBudget:  &requestBudget{concurrent: 8, perMinute: 1}}
+	body := `{"repository":{"full_name":"example/api"}}`
+	mac := hmac.New(sha256.New, []byte("fixture"))
+	mac.Write([]byte(body))
+	signed := fmt.Sprintf("sha256=%x", mac.Sum(nil))
+	for _, tc := range []struct {
+		signature string
+		status    int
+	}{
+		{"sha256=" + strings.Repeat("0", 64), http.StatusUnauthorized},
+		{signed, http.StatusNoContent},
+		{signed, http.StatusTooManyRequests},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader(body))
+		r.Header.Set("X-Hub-Signature-256", tc.signature)
+		w := httptest.NewRecorder()
+		h.webhook(w, r)
+		if w.Code != tc.status {
+			t.Fatalf("want %d, got %d", tc.status, w.Code)
+		}
 	}
 }
 

@@ -155,9 +155,24 @@ func decodeMigration(row *sql.Row) (*Migration, error) {
 }
 
 func (s *PostgresStore) get(id string) (*Migration, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
+	return s.getForProviders(context.Background(), id, nil)
+}
+
+func (s *PostgresStore) getScoped(ctx context.Context, id string, identity principal) (*Migration, error) {
+	if identity.name == "" {
+		return nil, errNotFound
+	}
+	return s.getForProviders(ctx, id, identity.providers)
+}
+
+func (s *PostgresStore) getForProviders(ctx context.Context, id string, providers []string) (*Migration, error) {
+	if !idPattern.MatchString(id) {
+		return nil, errNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
 	defer cancel()
-	return decodeMigration(s.db.QueryRowContext(ctx, "SELECT document FROM docreview_migrations WHERE id = $1", id))
+	return decodeMigration(s.db.QueryRowContext(ctx, `SELECT document FROM docreview_migrations
+		WHERE id = $1 AND ($2::text[] IS NULL OR provider = ANY($2))`, id, pq.Array(providers)))
 }
 
 func lockedMigration(ctx context.Context, tx *sql.Tx, id string) (*Migration, error) {
@@ -171,18 +186,6 @@ func saveMigration(ctx context.Context, tx *sql.Tx, m *Migration) error {
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE docreview_migrations SET document = $2::jsonb, updated_at = now() WHERE id = $1", m.ID, string(data))
 	return err
-}
-
-func (s *PostgresStore) list(provider string, allowed ...string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
-	defer cancel()
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM docreview_migrations
-		WHERE ($1 = '' OR provider = $1) AND ($2::text[] IS NULL OR provider = ANY($2))
-		ORDER BY created_at, id`, strings.ToLower(provider), pq.Array(allowed))
-	if err != nil {
-		return nil, err
-	}
-	return migrationIDs(rows)
 }
 
 func migrationIDs(rows *sql.Rows) ([]string, error) {

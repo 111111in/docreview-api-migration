@@ -103,7 +103,7 @@ type StateStore interface {
 	Close() error
 	enqueue(Pull, Config, ...string) (string, bool, error)
 	get(string) (*Migration, error)
-	list(string, ...string) ([]string, error)
+	getScoped(context.Context, string, principal) (*Migration, error)
 	browse(context.Context, browseQuery) ([]migrationSummary, error)
 	edit(string, string, func(*Job) error) error
 	claim() (*Migration, *Job, error)
@@ -267,18 +267,17 @@ func (s *Store) get(id string) (*Migration, error) {
 	return s.read(id)
 }
 
-func (s *Store) list(provider string, allowed ...string) ([]string, error) {
+func (s *Store) getScoped(ctx context.Context, id string, identity principal) (*Migration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := strings.ToLower(provider)
-	ids := []string{}
-	for _, id := range s.ids {
-		repo := strings.ToLower(s.summaries[id].Pull.Repository)
-		if (key == "" || repo == key) && (allowed == nil || slices.Contains(allowed, repo)) {
-			ids = append(ids, id)
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return ids, nil
+	summary, exists := s.summaries[id]
+	if !exists || !identity.permits(summary.Pull.Repository) {
+		return nil, errNotFound
+	}
+	return s.read(id)
 }
 
 func (m *Migration) job(name string) (*Job, error) {

@@ -47,12 +47,13 @@ type Consumer struct {
 }
 
 type Report struct {
-	Spec          string            `json:"spec"`
-	Base          string            `json:"base"`
-	Head          string            `json:"head"`
-	Changes       []contract.Change `json:"changes"`
-	Documentation *review.Report    `json:"documentation,omitempty"`
-	Consumers     []ConsumerReport  `json:"consumers"`
+	UnverifiedOperations []string          `json:"unverified_operations,omitempty"`
+	Spec                 string            `json:"spec"`
+	Base                 string            `json:"base"`
+	Head                 string            `json:"head"`
+	Changes              []contract.Change `json:"changes"`
+	Documentation        *review.Report    `json:"documentation,omitempty"`
+	Consumers            []ConsumerReport  `json:"consumers"`
 }
 
 type ConsumerReport struct {
@@ -270,7 +271,7 @@ func Prepare(ctx context.Context, provider Provider, keep func(contract.Change) 
 		if err != nil {
 			return nil, err
 		}
-		return contract.Parse(data)
+		return contract.Parse(ctx, data)
 	}
 	old, err := load(before)
 	if err != nil {
@@ -280,8 +281,12 @@ func Prepare(ctx context.Context, provider Provider, keep func(contract.Change) 
 	if err != nil {
 		return nil, fmt.Errorf("read head contract: %w", err)
 	}
-	changes := contract.Compare(old, next)
+	changes, err := contract.Compare(ctx, old, next)
+	if err != nil {
+		return nil, err
+	}
 	report := Report{Spec: provider.Spec, Base: refs[0], Head: refs[1], Changes: []contract.Change{}}
+	report.UnverifiedOperations = contract.UnverifiedRetirements(old, next)
 	for _, key := range slices.Sorted(maps.Keys(changes)) {
 		if keep != nil {
 			changes[key] = slices.DeleteFunc(changes[key], func(change contract.Change) bool { return !keep(change) })

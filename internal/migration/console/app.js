@@ -275,6 +275,9 @@ function drawRetirement(watch, band, controls, route, reload) {
     watch.checked_at && "上次检查 " + date(watch.checked_at),
     watch.next_check_at && "下次检查 " + date(watch.next_check_at)].filter(Boolean).join(" · ")));
   if (watch.last_report) {
+    for (const operation of watch.last_report.unverified_operations || []) {
+      band.append(element("p", "meta", "需人工核验退役范围 · " + operation));
+    }
     const details = element("details");
     details.append(element("summary", "", "查看下游退役证据"));
     for (const consumer of watch.last_report.consumers || []) {
@@ -395,6 +398,12 @@ function readReport(report) {
       row.append(element("p", "meta", [change.field, change.replacement && "→ " + change.replacement, change.pointer].filter(Boolean).join(" ")));
     }
     nodes.push(row);
+  }
+  for (const operation of report.unverified_operations || []) {
+    nodes.push(element("p", "meta", "需人工核验退役范围 · " + operation));
+  }
+  for (const warning of report.warnings || []) {
+    nodes.push(element("p", "meta", warning));
   }
   const traces = report.trace ?? report.documentation?.trace ?? [];
   if (traces.length) {

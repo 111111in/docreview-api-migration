@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,8 +34,10 @@ func NewAccessHandler(registry Registry, worker *Worker, secret string, access A
 
 func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, access Access) http.Handler {
 	h := handler{registry: registry, worker: worker, keys: keys, access: access,
-		webhookBudget: &requestBudget{concurrent: 8, perMinute: 120},
-		exportBudget:  &requestBudget{concurrent: 2, perMinute: 20, perActor: 6}}
+		webhookPeerSeed: maphash.MakeSeed(),
+		webhookIngress:  &requestBudget{concurrent: 8, perActor: 120, concurrentPerActor: 2},
+		webhookBudget:   &requestBudget{concurrent: 8, perMinute: 120, perActor: 60},
+		exportBudget:    &requestBudget{concurrent: 2, perMinute: 20, perActor: 6}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /webhooks/github", h.webhook)
@@ -54,23 +59,27 @@ func NewScopedHandler(registry Registry, worker *Worker, keys WebhookKeys, acces
 }
 
 type handler struct {
-	registry      Registry
-	worker        *Worker
-	keys          WebhookKeys
-	access        Access
-	webhookBudget *requestBudget
-	exportBudget  *requestBudget
+	registry        Registry
+	worker          *Worker
+	keys            WebhookKeys
+	access          Access
+	webhookPeerSeed maphash.Seed
+	webhookIngress  *requestBudget
+	webhookBudget   *requestBudget
+	exportBudget    *requestBudget
 }
 
 type requestBudget struct {
-	mu         sync.Mutex
-	concurrent int
-	perMinute  int
-	perActor   int
-	active     int
-	window     time.Time
-	total      int
-	actors     map[string]int
+	mu                 sync.Mutex
+	concurrent         int
+	perMinute          int
+	perActor           int
+	concurrentPerActor int
+	activeActors       map[string]int
+	active             int
+	window             time.Time
+	total              int
+	actors             map[string]int
 }
 
 func (b *requestBudget) acquire(w http.ResponseWriter, actor string, now time.Time) bool {
@@ -81,13 +90,21 @@ func (b *requestBudget) acquire(w http.ResponseWriter, actor string, now time.Ti
 	}
 	retry := 0
 	switch {
-	case b.total >= b.perMinute || b.perActor > 0 && b.actors[actor] >= b.perActor:
+	case b.perMinute > 0 && b.total >= b.perMinute || b.perActor > 0 && b.actors[actor] >= b.perActor:
 		retry = int((b.window.Add(time.Minute).Sub(now) + time.Second - 1) / time.Second)
-	case b.active >= b.concurrent:
+	case b.active >= b.concurrent || b.concurrentPerActor > 0 && b.activeActors[actor] >= b.concurrentPerActor:
 		retry = 1
 	default:
 		b.active++
-		b.total++
+		if b.perMinute > 0 {
+			b.total++
+		}
+		if b.concurrentPerActor > 0 {
+			if b.activeActors == nil {
+				b.activeActors = make(map[string]int)
+			}
+			b.activeActors[actor]++
+		}
 		if b.perActor > 0 {
 			if b.actors == nil {
 				b.actors = make(map[string]int)
@@ -104,37 +121,57 @@ func (b *requestBudget) acquire(w http.ResponseWriter, actor string, now time.Ti
 	return false
 }
 
-func (b *requestBudget) release() {
+func (b *requestBudget) release(actor string) {
 	b.mu.Lock()
 	b.active--
+	if b.concurrentPerActor > 0 {
+		b.activeActors[actor]--
+		if b.activeActors[actor] == 0 {
+			delete(b.activeActors, actor)
+		}
+	}
 	b.mu.Unlock()
 }
 
-func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
+func (h handler) webhookPeer(address string) string {
+	host, _, _ := net.SplitHostPort(address)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.WithZone("").Unmap()
+		if ip.Is6() {
+			ip = netip.PrefixFrom(ip, 64).Masked().Addr()
+		}
+		host = ip.String()
+	}
+	// Bound the number of entries while keeping budgets separate by TCP peer.
+	return strconv.FormatUint(maphash.String(h.webhookPeerSeed, host)%2048, 10)
+}
+
+func (h handler) verifyWebhook(w http.ResponseWriter, r *http.Request) ([]byte, string) {
 	prefix, signature, _ := strings.Cut(r.Header.Get("X-Hub-Signature-256"), "=")
 	var received [sha256.Size]byte
 	if prefix != "sha256" || len(signature) != hex.EncodedLen(len(received)) {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
-		return
+		return nil, ""
 	}
 	if _, err := hex.Decode(received[:], []byte(signature)); err != nil {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
-		return
+		return nil, ""
 	}
-	if !h.webhookBudget.acquire(w, "", time.Now()) {
-		return
+	peer := h.webhookPeer(r.RemoteAddr)
+	if !h.webhookIngress.acquire(w, peer, time.Now()) {
+		return nil, ""
 	}
-	defer h.webhookBudget.release()
+	defer h.webhookIngress.release(peer)
 	const maxBody = 2 << 20
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		var limit *http.MaxBytesError
 		if errors.As(err, &limit) {
 			http.Error(w, "delivery too large", http.StatusRequestEntityTooLarge)
-			return
+			return nil, ""
 		}
 		http.Error(w, "invalid delivery", http.StatusBadRequest)
-		return
+		return nil, ""
 	}
 	var envelope struct {
 		Repository struct {
@@ -143,15 +180,27 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		http.Error(w, "invalid GitHub delivery", http.StatusBadRequest)
-		return
+		return nil, ""
 	}
 	secret := h.keys.secret(envelope.Repository.FullName)
 	mac := hmac.New(sha256.New, secret)
 	mac.Write(body)
 	if len(secret) == 0 || !hmac.Equal(mac.Sum(nil), received[:]) {
 		http.Error(w, "invalid GitHub signature", http.StatusUnauthorized)
+		return nil, ""
+	}
+	return body, strings.ToLower(envelope.Repository.FullName)
+}
+
+func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
+	body, repository := h.verifyWebhook(w, r)
+	if body == nil {
 		return
 	}
+	if !h.webhookBudget.acquire(w, repository, time.Now()) {
+		return
+	}
+	defer h.webhookBudget.release(repository)
 	switch event := r.Header.Get("X-GitHub-Event"); event {
 	case "push", "check_run":
 		h.downstreamWebhook(w, event, body)
@@ -170,7 +219,7 @@ func (h handler) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid pull request payload", http.StatusBadRequest)
 		return
 	}
-	config, registered := h.registry[strings.ToLower(envelope.Repository.FullName)]
+	config, registered := h.registry[repository]
 	if !registered ||
 		!slices.Contains([]string{"opened", "synchronize", "reopened", "edited"}, event.Action) {
 		w.WriteHeader(http.StatusNoContent)
@@ -206,12 +255,20 @@ func (h handler) enqueue(w http.ResponseWriter, p Pull, config Config, actor str
 }
 
 func (h handler) list(w http.ResponseWriter, r *http.Request) {
-	items, err := h.worker.store.list(r.URL.Query().Get("provider"), caller(r).providers...)
-	if err != nil {
-		fail(w, err)
+	items, next, ok := h.browsePage(w, r)
+	if !ok {
 		return
 	}
-	sendJSON(w, http.StatusOK, items)
+	if next != "" {
+		query := r.URL.Query()
+		query.Set("cursor", next)
+		w.Header().Set("Link", `</migrations?`+query.Encode()+`>; rel="next"`)
+	}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	sendJSON(w, http.StatusOK, ids)
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {

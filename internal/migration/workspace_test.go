@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -49,6 +52,26 @@ func TestWorkspaceBrowseLocal(t *testing.T) {
 func TestPostgresWorkspaceBrowse(t *testing.T) {
 	_, first, second := postgresTestStores(t)
 	testWorkspaceBrowse(t, first, second)
+}
+
+func TestLocalScopedReadChecksIndexBeforeReadingSnapshot(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	pull, config := postgresFixture(7)
+	id, _, err := store.enqueue(pull, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.dir, id+".json"), []byte("invalid JSON"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	identity := principal{name: "viewer", providers: []string{"example/other"}}
+	if _, err := store.getScoped(t.Context(), id, identity); !errors.Is(err, errNotFound) {
+		t.Fatalf("expected denial before decoding the inaccessible snapshot: %v", err)
+	}
 }
 
 func testWorkspaceBrowse(t *testing.T, writer, reader StateStore) {
@@ -123,6 +146,30 @@ func testWorkspaceBrowse(t *testing.T, writer, reader StateStore) {
 	pull.Repository, pull.Number = "example/other", 7
 	if response.Code != 200 || strings.Contains(response.Body.String(), pull.id()) {
 		t.Fatalf("legacy list exposes ungranted upstream: %d %s", response.Code, response.Body.String())
+	}
+	legacyPath := "/migrations?pr=7&limit=1"
+	for i := range 2 {
+		response := tokenRequest(scoped, "GET", legacyPath, "", scopeToken)
+		var page []string
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &page) != nil ||
+			len(page) != 1 || page[0] != archived[i].ID {
+			t.Fatalf("unexpected legacy page %d: %d %s", i, response.Code, response.Body.String())
+		}
+		link := response.Header().Get("Link")
+		if i == 0 {
+			path, found := strings.CutSuffix(strings.TrimPrefix(link, "<"), `>; rel="next"`)
+			if !found || !strings.HasPrefix(path, "/migrations?") {
+				t.Fatalf("missing legacy next page: %q", link)
+			}
+			legacyPath = path
+		} else if link != "" {
+			t.Fatalf("last page has next link: %q", link)
+		}
+	}
+	if postgres, ok := writer.(*PostgresStore); ok {
+		if _, err := postgres.db.ExecContext(t.Context(), `UPDATE docreview_migrations SET document = 'false'::jsonb WHERE id = $1`, pull.id()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, path := range []string{"/migrations/" + pull.id(), "/migrations/" + pull.id() + "/evidence"} {
 		if got := tokenRequest(scoped, "GET", path, "", scopeToken).Code; got != 404 {

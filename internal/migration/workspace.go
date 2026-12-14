@@ -87,10 +87,11 @@ type evidenceManifest struct {
 }
 
 func (h handler) exportEvidence(w http.ResponseWriter, r *http.Request) {
-	if !h.exportBudget.acquire(w, caller(r).name, time.Now()) {
+	actor := caller(r).name
+	if !h.exportBudget.acquire(w, actor, time.Now()) {
 		return
 	}
-	defer h.exportBudget.release()
+	defer h.exportBudget.release(actor)
 	m, err := h.migration(r)
 	if err != nil {
 		fail(w, err)

@@ -143,11 +143,7 @@ func (s *PostgresStore) ImportLocalState(dir string) (created, existing int, err
 		return 0, 0, err
 	}
 	defer local.Close()
-	ids, err := local.list("")
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, id := range ids {
+	for _, id := range local.ids {
 		m, err := local.get(id)
 		if err != nil {
 			return created, existing, err

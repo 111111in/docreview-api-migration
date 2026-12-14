@@ -230,7 +230,7 @@ func (w *Worker) analyze(ctx context.Context, m *Migration, j *Job) error {
 		}
 		result := res.Consumers[0]
 		j.Patch, report = result.Patch, res
-		manual = len(result.Warnings) > 0 || slices.ContainsFunc(result.Findings, func(f impact.Finding) bool {
+		manual = len(res.UnverifiedOperations) > 0 || len(result.Warnings) > 0 || slices.ContainsFunc(result.Findings, func(f impact.Finding) bool {
 			return f.Status != impact.PatchReady
 		})
 	}

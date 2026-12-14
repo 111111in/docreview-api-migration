@@ -11,13 +11,14 @@ import (
 )
 
 type GateReport struct {
-	Ready       bool              `json:"ready"`
-	Provider    string            `json:"provider"`
-	Spec        string            `json:"spec"`
-	Base        string            `json:"merge_base"`
-	Head        string            `json:"head"`
-	Retirements []contract.Change `json:"retirements"`
-	Consumers   []GateConsumer    `json:"consumers"`
+	Ready                bool              `json:"ready"`
+	Provider             string            `json:"provider"`
+	Spec                 string            `json:"spec"`
+	Base                 string            `json:"merge_base"`
+	Head                 string            `json:"head"`
+	Retirements          []contract.Change `json:"retirements"`
+	UnverifiedOperations []string          `json:"unverified_operations,omitempty"`
+	Consumers            []GateConsumer    `json:"consumers"`
 }
 
 type GateConsumer struct {
@@ -58,7 +59,12 @@ func checkRetirement(ctx context.Context, config Config, base, head string, g *g
 	}
 	provider := scanner.Report
 	report := &GateReport{Ready: true, Provider: config.Provider.GitHub, Spec: provider.Spec,
-		Base: provider.Base, Head: provider.Head, Retirements: provider.Changes, Consumers: []GateConsumer{}}
+		Base: provider.Base, Head: provider.Head, Retirements: provider.Changes, Consumers: []GateConsumer{},
+		UnverifiedOperations: provider.UnverifiedOperations}
+	if len(report.UnverifiedOperations) > 0 {
+		report.Ready = false
+		return report, nil
+	}
 	if len(report.Retirements) == 0 {
 		return report, nil
 	}

@@ -3,6 +3,7 @@ package contract
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,29 @@ import (
 )
 
 const resource = "https://docreview.invalid/openapi.json"
+
+const (
+	maxOperations      = 4096
+	maxFieldsPerSchema = 2048
+	maxExpandedFields  = 64 << 10
+	maxReferenceSteps  = 1 << 20
+	maxSchemaPathBytes = 16 << 20
+)
+
+type parseBudget struct {
+	ctx            context.Context
+	fields         int
+	referenceSteps int
+	pathBytes      int
+}
+
+func (b *parseBudget) chargePath(bytes int) error {
+	b.pathBytes += bytes
+	if b.pathBytes > maxSchemaPathBytes {
+		return fmt.Errorf("OpenAPI exceeds the limit of %d bytes of expanded schema paths", maxSchemaPathBytes)
+	}
+	return b.ctx.Err()
+}
 
 var methods = []string{"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 
@@ -89,7 +113,10 @@ func DecodeJSON(r io.Reader, target any) error {
 	return nil
 }
 
-func Parse(data []byte) (*Document, error) {
+func Parse(ctx context.Context, data []byte) (*Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var raw map[string]any
 	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
 		if err := DecodeJSON(bytes.NewReader(data), &raw); err != nil {
@@ -116,6 +143,10 @@ func Parse(data []byte) (*Document, error) {
 	if !ok {
 		return nil, fmt.Errorf("OpenAPI paths object is missing")
 	}
+	if len(paths) > maxOperations {
+		return nil, fmt.Errorf("OpenAPI exceeds the limit of %d paths", maxOperations)
+	}
+	budget := parseBudget{ctx: ctx}
 	doc := &Document{
 		Operations: make(map[string]*Operation),
 		raw:        raw, compiler: jsonschema.NewCompiler(), cache: make(map[string]*jsonschema.Schema),
@@ -126,11 +157,14 @@ func Parse(data []byte) (*Document, error) {
 		return nil, fmt.Errorf("register JSON Schema resource: %w", err)
 	}
 	for _, route := range sortedKeys(paths) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !strings.HasPrefix(route, "/") {
 			continue
 		}
 		pathPtr := "/paths/" + escape(route)
-		pathItem, pointer, err := doc.resolve(paths[route], pathPtr)
+		pathItem, pointer, err := doc.resolve(paths[route], pathPtr, &budget)
 		if err != nil {
 			return nil, err
 		}
@@ -139,23 +173,29 @@ func Parse(data []byte) (*Document, error) {
 			if !ok {
 				continue
 			}
+			if err := budget.chargePath(len(route) + len(pointer)); err != nil {
+				return nil, err
+			}
+			if len(doc.Operations) >= maxOperations {
+				return nil, fmt.Errorf("OpenAPI exceeds the limit of %d operations", maxOperations)
+			}
 			key := strings.ToUpper(method) + " " + route
 			op := &Operation{Key: key, Method: strings.ToUpper(method), Path: route}
 			op.ID, _ = item["operationId"].(string)
 			op.Summary, _ = item["summary"].(string)
 			if item["requestBody"] != nil {
-				if err := doc.populateBody(op, item["requestBody"], pointer+"/"+method+"/requestBody"); err != nil {
+				if err := doc.populateBody(op, item["requestBody"], pointer+"/"+method+"/requestBody", &budget); err != nil {
 					return nil, fmt.Errorf("%s: %w", key, err)
 				}
 			}
 			doc.Operations[key] = op
 		}
 	}
-	return doc, nil
+	return doc, ctx.Err()
 }
 
-func (d *Document) populateBody(op *Operation, rawBody any, pointer string) error {
-	body, pointer, err := d.resolve(rawBody, pointer)
+func (d *Document) populateBody(op *Operation, rawBody any, pointer string, budget *parseBudget) error {
+	body, pointer, err := d.resolve(rawBody, pointer, budget)
 	if err != nil {
 		return err
 	}
@@ -166,7 +206,7 @@ func (d *Document) populateBody(op *Operation, rawBody any, pointer string) erro
 		return nil
 	}
 	op.Pointer = pointer + "/content/application~1json/schema"
-	schema, schemaPointer, err := d.resolve(rawSchema, op.Pointer)
+	schema, schemaPointer, err := d.resolve(rawSchema, op.Pointer, budget)
 	if err != nil {
 		return err
 	}
@@ -192,16 +232,32 @@ func (d *Document) populateBody(op *Operation, rawBody any, pointer string) erro
 		op.Pointer = ""
 		return nil
 	}
-	required, _ := schema["required"].([]any)
+	rawRequired, _ := schema["required"].([]any)
+	if len(properties) > maxFieldsPerSchema || len(rawRequired) > maxFieldsPerSchema {
+		return fmt.Errorf("OpenAPI request schema exceeds the limit of %d field declarations", maxFieldsPerSchema)
+	}
+	budget.fields += len(properties) + len(rawRequired)
+	if budget.fields > maxExpandedFields {
+		return fmt.Errorf("OpenAPI exceeds the limit of %d expanded field declarations", maxExpandedFields)
+	}
+	required := make(map[string]bool, len(rawRequired))
+	for _, value := range rawRequired {
+		if name, ok := value.(string); ok {
+			required[name] = true
+		}
+	}
 	op.Fields = make(map[string]Field, len(properties))
 	for _, key := range sortedKeys(properties) {
+		if err := budget.chargePath(len(schemaPointer) + 2*len(key)); err != nil {
+			return err
+		}
 		fieldPointer := schemaPointer + "/properties/" + escape(key)
 		rawProperty, ok := properties[key].(map[string]any)
 		if !ok { // JSON Schema also permits boolean subschemas.
-			op.Fields[key] = Field{Required: slices.Contains(required, any(key)), Pointer: fieldPointer, Definition: fieldPointer}
+			op.Fields[key] = Field{Required: required[key], Pointer: fieldPointer, Definition: fieldPointer}
 			continue
 		}
-		property, definition, err := d.resolve(rawProperty, fieldPointer)
+		property, definition, err := d.resolve(rawProperty, fieldPointer, budget)
 		if err != nil {
 			return err
 		}
@@ -209,7 +265,7 @@ func (d *Document) populateBody(op *Operation, rawBody any, pointer string) erro
 			continue
 		}
 		field := Field{
-			Type: typeString(property["type"]), Required: slices.Contains(required, any(key)),
+			Type: typeString(property["type"]), Required: required[key],
 			Pointer: fieldPointer, Definition: definition,
 			shape: property,
 		}
@@ -240,9 +296,12 @@ func sample(property map[string]any) (any, bool) {
 	return nil, false
 }
 
-func (d *Document) resolve(raw any, pointer string) (map[string]any, string, error) {
+func (d *Document) resolve(raw any, pointer string, budget *parseBudget) (map[string]any, string, error) {
 	seen := make(map[string]bool)
 	for {
+		if err := budget.ctx.Err(); err != nil {
+			return nil, "", err
+		}
 		obj, ok := raw.(map[string]any)
 		if !ok {
 			return nil, "", fmt.Errorf("expected object at %s", pointer)
@@ -255,6 +314,9 @@ func (d *Document) resolve(raw any, pointer string) (map[string]any, string, err
 			return nil, "", fmt.Errorf("unsupported or cyclic schema reference %q", ref)
 		}
 		seen[ref] = true
+		if err := budget.chargePath(len(ref)); err != nil {
+			return nil, "", err
+		}
 		var err error
 		pointer, err = url.PathUnescape(ref[1:])
 		if err != nil {
@@ -262,6 +324,10 @@ func (d *Document) resolve(raw any, pointer string) (map[string]any, string, err
 		}
 		raw = d.raw
 		for token := range strings.SplitSeq(strings.TrimPrefix(pointer, "/"), "/") {
+			budget.referenceSteps++
+			if budget.referenceSteps > maxReferenceSteps {
+				return nil, "", fmt.Errorf("OpenAPI exceeds the limit of %d reference steps", maxReferenceSteps)
+			}
 			key := strings.NewReplacer("~1", "/", "~0", "~").Replace(token)
 			node, _ := raw.(map[string]any)
 			raw = node[key]
@@ -282,9 +348,25 @@ func (d *Document) Validator(pointer string) (*jsonschema.Schema, error) {
 	return compiled, nil
 }
 
-func Compare(base, head *Document) map[string][]Change {
+// UnverifiedRetirements identifies previously trackable request objects that
+// no longer have a shape the field comparison can examine.
+func UnverifiedRetirements(base, head *Document) []string {
+	var operations []string
+	for key, previous := range base.Operations {
+		if current := head.Operations[key]; previous.Pointer != "" && (current == nil || current.Pointer == "") {
+			operations = append(operations, key)
+		}
+	}
+	slices.Sort(operations)
+	return operations
+}
+
+func Compare(ctx context.Context, base, head *Document) (map[string][]Change, error) {
 	changes := make(map[string][]Change)
 	for key, current := range head.Operations {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		prior := base.Operations[key]
 		if prior == nil || prior.Pointer == "" || current.Pointer == "" {
 			continue
@@ -299,6 +381,9 @@ func Compare(base, head *Document) map[string][]Change {
 		// Process removals and renames first so a moved value can satisfy a
 		// new required field without needing a separate example value.
 		for _, name := range sortedKeys(prior.Fields) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if _, exists := current.Fields[name]; exists {
 				continue
 			}
@@ -335,6 +420,9 @@ func Compare(base, head *Document) map[string][]Change {
 			add(name, PossibleRename, current.Definition, "", "")
 		}
 		for _, name := range sortedKeys(current.Fields) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			after := current.Fields[name]
 			before := prior.Fields[name]
 			if after.Required && !before.Required {
@@ -351,7 +439,7 @@ func Compare(base, head *Document) map[string][]Change {
 			changes[key] = operationChanges
 		}
 	}
-	return changes
+	return changes, ctx.Err()
 }
 
 func sameAliasShape(old, before, after Field) bool {

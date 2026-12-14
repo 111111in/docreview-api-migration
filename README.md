@@ -71,7 +71,7 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 
 | HTTP 接口 | 用途 |
 | --- | --- |
-| `GET /migrations` | 列出迁移 ID，可用 `?provider=owner/repo` 按上游筛选 |
+| `GET /migrations` | 按创建时间倒序返回迁移 ID 数组。支持 `provider`、`pr` 和 `limit`，默认 20 条，最多 100 条。通过 `Link` 响应头的 `rel="next"` 读取下一页 |
 | `POST /migrations` | 提交 `{"repository":"owner/repo","number":42}` 导入已登记的上游 PR。服务从 GitHub 读取当前提交，并与 Webhook 共用快照去重逻辑 |
 | `GET /workspace/migrations` | 按 `provider`、`pr` 查询摘要，按创建时间倒序。下一页传入响应中的 `next_cursor`，`limit` 默认 20，最多 100 |
 | `GET /migrations/{id}` | 查询各任务状态、固定提交、审计和产物链接 |
@@ -91,11 +91,13 @@ $json = @{ users = @($entry) } | ConvertTo-Json -Depth 5
 
 控制台发起的 GitHub 查询按每个服务实例限制为每个身份每分钟 30 次远端请求、全实例每分钟 120 次，最多同时执行 4 次远端请求。超额返回 HTTP 429。相同的并发查询共享一次 GitHub 请求，查询结束后立即释放结果。下一次查询会重新读取 GitHub 上的检查，并核验草稿和目标分支。
 
-每个实例在读取 Webhook 请求体之前检查预算，最多同时处理 8 次投递，每分钟接收 120 次进入处理流程的投递，单个请求体上限为 2 MiB。证据包每个实例最多同时导出 2 次，每分钟共 20 次，每个身份每分钟 6 次。触发请求预算时返回 HTTP 429 和 `Retry-After`，ZIP 内容解压后超过 32 MiB 时返回 HTTP 413。
+每个实例最多同时读取并验签 8 次 Webhook 投递。验签前按 TCP 对端 IP 分配额度（IPv6 按 `/64` 聚合），每个来源最多同时验签 2 次、每分钟 120 次，单个请求体上限 2 MiB。验签通过后另有每实例每分钟 120 次、每仓库每分钟 60 次的处理额度。服务按直接连接的对端计数。经反向代理接入时，代理层可根据 GitHub 官方网段放行 Webhook。证据包每个实例最多同时导出 2 次，每分钟共 20 次，每个身份每分钟 6 次。触发请求预算时返回 HTTP 429 和 `Retry-After`，ZIP 内容解压后超过 32 MiB 时返回 HTTP 413。[GitHub Webhook 接入建议](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
+
+收到 429 或遇到服务中断时，可在仓库的 **Settings → Webhooks → Recent deliveries** 查看失败记录并选择 **Redeliver**。如果只需恢复上游 PR 当前状态，也可以从工作台重新导入 PR。重复投递同一快照沿用已有迁移记录。下游事件丢失时，已开启的退役跟踪仍会定时复查。[GitHub 重发投递说明](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks)
 
 迁移记录按上游仓库、PR 编号和两端提交去重。默认单实例通过原子替换写入本地 JSON，重启时恢复中断任务。多个实例可使用 PostgreSQL 共享状态和待执行任务。补丁在临时 Git 索引上校验，业务测试由下游 CI 执行。
 
-每个上游每小时最多接收 60 个新快照，最多有 64 个已排队或执行中的分析及发布任务，以及 16 个持续跟踪的退役任务。已存在的快照仍可读取，超额新任务返回 HTTP 429。每次分析最多读取 512 个文件与 64 MiB 源码，单文件上限为 8 MiB。Git 文件清单也有 8 MiB 上限。超预算的分析会失败，缩小登记的扫描范围后再重试。
+每个上游每小时最多接收 60 个新快照，最多有 64 个已排队或执行中的分析及发布任务，以及 16 个持续跟踪的退役任务。已存在的快照仍可读取，超额新任务返回 HTTP 429。每次分析最多读取 512 个文件与 64 MiB 源码，单文件上限为 8 MiB。Git 文件清单也有 8 MiB 上限。每份 OpenAPI 最多 4096 个路径和 4096 个操作，单个请求结构最多 2048 个属性或必填声明。展开后的整份契约最多 65536 个字段声明（属性和必填项合计）、16 MiB 的累计路径与引用文本，以及 1048576 步本地引用解析。超预算的分析会失败并说明原因。
 
 自动 Git 拉取按镜像串行执行。应用拒绝已达 2 GiB 的镜像，并在拉取过程中抽样检查单次增长是否达到 256 MiB。抽样检查允许短时超量；部署时应将镜像放在设有文件系统配额的独立卷上。已超额的镜像由维护者处理。
 
@@ -131,7 +133,7 @@ go build -o dist/docreview.exe ./cmd/docreview
 .\dist\docreview.exe gate -config path/to/registry.json -base $baseSha -head $headSha -out out/retirement.json
 ~~~
 
-`gate` 检查 OpenAPI 现有 JSON 请求对象的顶层字段退役。它要求每个登记下游的目标分支有可识别的相关 Go 调用，且扫描无旧键命中或待人工核实的请求，所有已登记的 CI 检查也在同一提交上通过。缺少证据、CI 失败或分支在扫描期间变化时，报告会给出阻塞原因。退出码 `0` 表示通过或当前契约没有退役项，`1` 表示卡在下游，`2` 表示输入或运行错误。
+`gate` 检查 OpenAPI 现有 JSON 请求对象的顶层字段退役。它要求每个登记下游的目标分支有可识别的相关 Go 调用，且扫描无旧键命中或待人工核实的请求，所有已登记的 CI 检查也在同一提交上通过。原本可分析的请求对象被移除或变成无法分析的结构时，门禁会阻塞并在 `unverified_operations` 中列出待人工复核的操作。缺少证据、CI 失败或分支在扫描期间变化时，报告会给出阻塞原因。退出码 `0` 表示通过或当前契约没有退役项，`1` 表示门禁阻塞，`2` 表示输入或运行错误。
 
 接入上游公开演示仓库时，可复制 [工作流样例](examples/migration/retirement-workflow.yml)，填入已发布的 DocReview 提交，将可信配置放到上游的 `.docreview/retirement.json`。样例将每个公开下游克隆到 `../../consumers/<name>`（相对配置），可从 [注册配置](examples/migration/registry.example.json) 调整路径。把 `DocReview retirement` 加为上游分支的必需检查。下游迁移合入并通过目标分支 CI 后，重新运行上游 PR 的检查。私有仓库可用已有 Git 镜像与能读取目标仓库 Checks 的 `DOCREVIEW_GITHUB_TOKEN` 在可信运行环境里调用 CLI。[GitHub 必需检查](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
 
